@@ -1,0 +1,87 @@
+namespace hg
+
+// Compact thread-major layout. Adjacent threads access adjacent f32s.
+@derive(Copy)
+pub struct Layout { threads: u64, values: u64 }
+pub fn layout(threads: u64, values: u64) -> Layout
+    requires threads > 0 && threads <= 1024 && values > 0 && values <= 32 {
+    Layout { threads, values }
+}
+pub fn Layout.size(tv: Layout) -> u64 { tv.threads * tv.values }
+pub fn Layout.offset(tv: Layout, tid: u64, v: u64) -> u64 {
+    tid + v * tv.threads
+}
+
+pub struct Tensor { name: str }
+pub fn tensor(name: str) -> Tensor { Tensor { name: name.clone() } }
+@derive(Copy)
+pub struct Index { id: u64 }
+@derive(Copy)
+pub struct Scalar { id: u64 }
+pub struct Kernel { tv: Layout, code: str, next: u64 }
+
+pub fn begin(tv: Layout) -> Kernel {
+    let code = "// threads=${tv.threads} values=${tv.values}\n"
+    code.push("module {\n  llvm.func ptx_kernelcc @vector_add(%a: !llvm.ptr<1>, %b: !llvm.ptr<1>, %out: !llvm.ptr<1>, %n: i32) {\n")
+    code.push("    %tid = nvvm.read.ptx.sreg.tid.x : i32\n")
+    code.push("    %bid = nvvm.read.ptx.sreg.ctaid.x : i32\n")
+    code.push("    %tile = llvm.mlir.constant(${tv.size()} : i32) : i32\n")
+    code.push("    %base = llvm.mul %bid, %tile : i32\n")
+    code.push("    %first = llvm.add %base, %tid : i32\n")
+    Kernel { tv, code, next: 0 }
+}
+
+priv fn Kernel.fresh(mut k: Kernel) -> u64 {
+    let id = k.next
+    k.next += 1
+    id
+}
+
+// Each partition opens a guarded region, including the last partial tile.
+pub fn Kernel.partition(mut k: Kernel, v: u64) -> Index {
+    let id = k.fresh()
+    let delta = k.tv.offset(0, v)
+    k.code.push("    %d$id = llvm.mlir.constant($delta : i32) : i32\n")
+    k.code.push("    %i$id = llvm.add %first, %d$id : i32\n")
+    k.code.push("    %ok$id = llvm.icmp \"ult\" %i$id, %n : i32\n")
+    k.code.push("    llvm.cond_br %ok$id, ^body$id, ^next$id\n  ^body$id:\n")
+    Index { id }
+}
+priv fn Kernel.address(mut k: Kernel, t: Tensor, lane: Index) -> u64 {
+    let id = k.fresh()
+    k.code.push("    %p$id = llvm.getelementptr %${t.name}[%i${lane.id}] : (!llvm.ptr<1>, i32) -> !llvm.ptr<1>, f32\n")
+    id
+}
+pub fn Kernel.load(mut k: Kernel, t: Tensor, lane: Index) -> Scalar {
+    let id = k.address(t, lane)
+    k.code.push("    %x$id = llvm.load %p$id : !llvm.ptr<1> -> f32\n")
+    Scalar { id }
+}
+pub fn Kernel.add(mut k: Kernel, a: Scalar, b: Scalar) -> Scalar {
+    let id = k.fresh()
+    k.code.push("    %x$id = llvm.fadd %x${a.id}, %x${b.id} : f32\n")
+    Scalar { id }
+}
+pub fn Kernel.store(mut k: Kernel, t: Tensor, lane: Index, x: Scalar) {
+    let id = k.address(t, lane)
+    k.code.push("    llvm.store %x${x.id}, %p$id : f32, !llvm.ptr<1>\n")
+}
+pub fn Kernel.end_partition(mut k: Kernel, lane: Index) {
+    k.code.push("    llvm.br ^next${lane.id}\n  ^next${lane.id}:\n")
+}
+pub fn Kernel.finish(mut k: Kernel) -> str {
+    k.code.push("    llvm.return\n  }\n}\n")
+    k.code.clone()
+}
+
+test "thread value partition covers a whole tile in order" {
+    let tv = layout(128, 4)
+    let cursor: u64 = 0
+    for v in 0..tv.values {
+        for tid in 0..tv.threads {
+            assert tv.offset(tid, v) == cursor
+            cursor += 1
+        }
+    }
+    assert cursor == tv.size()
+}

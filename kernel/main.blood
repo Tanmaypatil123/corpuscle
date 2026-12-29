@@ -1,0 +1,23 @@
+namespace hemoglobin
+
+// The Blood loop specializes the device program at generation time.
+pub fn vector_add() -> str {
+    let tv = hg.layout(128, 4)
+    let k = hg.begin(tv)
+    let a = hg.tensor("a")
+    let b = hg.tensor("b")
+    let out = hg.tensor("out")
+    for v in 0..tv.values {
+        let lane = k.partition(v)
+        let x = k.load(a, lane)
+        let y = k.load(b, lane)
+        let sum = k.add(x, y)
+        k.store(out, lane, sum)
+        k.end_partition(lane)
+    }
+    k.finish()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(vector_add())?
+}
