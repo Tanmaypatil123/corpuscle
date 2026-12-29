@@ -1,12 +1,57 @@
 namespace hg_runtime
 
+fn load(path: std.ffi.CStr) -> u64 needs { Driver } fails { Problem } {
+    let m: u64 = 0
+    check(Driver.load(mut m, path), "load")?
+    m
+}
+
+fn lookup(m: u64, name: std.ffi.CStr) -> u64 needs { Driver } fails { Problem } {
+    let f: u64 = 0
+    check(Driver.function(mut f, m, name), "function")?
+    f
+}
+
+fn stream() -> u64 needs { Driver } fails { Problem } {
+    let s: u64 = 0
+    check(Driver.stream(mut s, 1), "create nonblocking stream")?
+    s
+}
+
+fn alloc(count: u64) -> u64 needs { Driver } fails { Problem } {
+    let p: u64 = 0
+    check(Driver.alloc(mut p, count * 4), "alloc")?
+    p
+}
+
 @derive(Copy)
-struct Job { f: u64, grid: u32, block: u32, params: u64 }
+enum Arg { Ptr(u64), I32(i32), F32(f32) }
+
+// CUDA reads the low four bytes for 32-bit parameters on little-endian hosts.
+fn Arg.bits(a: Arg) -> u64 {
+    match a {
+        .Ptr(p) => p,
+        .I32(i) => i.cast_unsigned().to_u64(),
+        .F32(x) => x.to_bits().to_u64(),
+    }
+}
+
+fn params(args: [Arg]) -> u64 needs { Driver } fails { Problem } {
+    if args.is_empty() { return 0 }
+    let words = Vec.with_capacity<u64>(args.len())
+    for a in args { words.push(a.bits()) }
+    let p = Driver.params(words)
+    if p == 0 { fail .Allocation }
+    p
+}
+
+@derive(Copy)
+struct Job { f: u64, grid: (u32, u32, u32), block: u32, shared: u32, stream: u64, params: u64 }
 
 fn Job.enqueue(j: Job, count: u64) needs { Driver } fails { Problem } {
     for _i in 0..count {
-        let status = Driver.launch(j.f, j.grid, 1, 1, j.block, 1, 1, 0, 0, j.params, 0)
-        if status != 0 { fail .Cuda { op: "launch", status } }
+        check(Driver.launch(j.f, j.grid.0, j.grid.1, j.grid.2, j.block, 1, 1,
+                            j.shared, j.stream, j.params, 0), "launch")?
     }
 }
 
@@ -28,9 +73,9 @@ fn Job.sample(j: Job, n: u64, start: u64, end: u64, count: u64)
         check(Driver.sync(), "sync")?
         let t2 = Driver.clock()
 
-        check(Driver.record(start, 0), "start")?
+        check(Driver.record(start, j.stream), "start")?
         j.enqueue(count)?
-        check(Driver.record(end, 0), "end")?
+        check(Driver.record(end, j.stream), "end")?
         check(Driver.wait(end), "wait")?
         let ms: f32 = 0.0
         check(Driver.elapsed(mut ms, start, end), "elapsed")?
@@ -43,20 +88,17 @@ fn run(f: u64, threads: u64, tile: u64)
     let start: u64 = 0
     let end: u64 = 0
     check(Driver.event(mut start, 0), "create start")?
-    defer cleanup(Driver.destroy(start))
+    defer check(Driver.destroy(start), "destroy start")?
     check(Driver.event(mut end, 0), "create end")?
-    defer cleanup(Driver.destroy(end))
+    defer check(Driver.destroy(end), "destroy end")?
     let cap: u64 = 16777216 + tile
     let bytes = cap * 4
-    let a: u64 = 0
-    let b: u64 = 0
-    let out: u64 = 0
-    check(Driver.alloc(mut a, bytes), "alloc a")?
-    defer cleanup(Driver.free(a))
-    check(Driver.alloc(mut b, bytes), "alloc b")?
-    defer cleanup(Driver.free(b))
-    check(Driver.alloc(mut out, bytes), "alloc out")?
-    defer cleanup(Driver.free(out))
+    let a = alloc(cap)?
+    defer check(Driver.free(a), "free a")?
+    let b = alloc(cap)?
+    defer check(Driver.free(b), "free b")?
+    let out = alloc(cap)?
+    defer check(Driver.free(out), "free out")?
     let x = Vec.filled<f32>(cap, 0.0)
     let y = Vec.filled<f32>(cap, 0.0)
     let result = Vec.filled<f32>(cap, 0.0)
@@ -68,23 +110,39 @@ fn run(f: u64, threads: u64, tile: u64)
     check(Driver.upload(b, y, bytes), "upload b")?
     std.sys.Stdio.write_out("frequency ${Driver.frequency()}\n")?
     for n in [0u64, 1, tile - 1, tile, tile + 1, 123457, 1048576, 4194304, 16777216] {
-        let args = Driver.params(a, b, out, n.to_i32())
-        if args == 0 { fail .Invalid }
+        let args = params([.Ptr(a), .Ptr(b), .Ptr(out), .I32(n.to_i32())])?
         defer Driver.drop_params(args)
-        let job = Job { f, grid: ((n + tile - 1) / tile).to_u32(), block: threads.to_u32(), params: args }
+        let grid = ((n + tile - 1) / tile).to_u32()
+        let job = Job { f, grid: (grid, 1, 1), block: threads.to_u32(), shared: 0, stream: 0, params: args }
         // 0x7fc00000 is a quiet NaN. All valid results are finite.
         check(Driver.fill(out, 2143289344, n + tile), "fill")?
         if n > 0 { job.enqueue(1)? }
         check(Driver.download(mut result, out, (n + tile) * 4), "download")?
         for i in 0..n {
-            if result[i] != x[i] + y[i] { fail .Wrong { n, index: i } }
+            if result[i] != x[i] + y[i] { fail .Wrong { kernel: "vector_add n=$n", index: i } }
         }
         for i in n..(n + tile) {
-            if result[i] == result[i] { fail .Wrong { n, index: i } }
+            if result[i] == result[i] { fail .Wrong { kernel: "vector_add n=$n", index: i } }
         }
         std.sys.Stdio.write_out("pass $n\n")?
         if n == tile || n == 1048576 || n == 16777216 {
             job.measure(n, start, end)?
+        }
+    }
+}
+
+test "mixed parameters outlive the packing buffer" {
+    provide { std.Unsafe } {
+        provide { Driver } {
+            assert params([])? == 0
+            let p = params([.Ptr(0x123456789abcdef0), .I32(-2), .F32(-1.5), .Ptr(0), .I32(7)])?
+            defer Driver.drop_params(p)
+            let argv = std.ffi.Ptr.from_raw<u64>(p)
+            assert std.ffi.Ptr.from_raw<u64>(argv.read_at(0)).read() == 0x123456789abcdef0
+            assert std.ffi.Ptr.from_raw<i32>(argv.read_at(1)).read() == -2
+            assert std.ffi.Ptr.from_raw<f32>(argv.read_at(2)).read() == -1.5
+            assert std.ffi.Ptr.from_raw<u64>(argv.read_at(3)).read() == 0
+            assert std.ffi.Ptr.from_raw<i32>(argv.read_at(4)).read() == 7
         }
     }
 }

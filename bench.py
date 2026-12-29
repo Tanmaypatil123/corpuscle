@@ -57,14 +57,14 @@ def cuda_api():
     return call
 
 
-def benchmark(cuda, resources, target):
+def benchmark(cuda, resources, target, folder=BUILD):
     import numpy as np
 
-    header = (BUILD / "vector_add.mlir").read_text().splitlines()[0]
+    header = (folder / "vector_add.mlir").read_text().splitlines()[0]
     threads, values = map(int, re.fullmatch(r"// threads=(\d+) values=(\d+)", header).groups())
     tile = threads * values
     module, fn = c.c_void_p(), c.c_void_p()
-    cuda("cuModuleLoad", c.byref(module), os.fsencode(BUILD / (target + ".cubin")))
+    cuda("cuModuleLoad", c.byref(module), os.fsencode(folder / (target + ".cubin")))
     resources.callback(cuda, "cuModuleUnload", module)
     cuda("cuModuleGetFunction", c.byref(fn), module, b"vector_add")
     events = [c.c_void_p(), c.c_void_p()]
@@ -122,14 +122,7 @@ def benchmark(cuda, resources, target):
     return dict(threads=threads, values=values, tested_sizes=checks, timings=rows)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--all-targets", action="store_true", help="also cross-compile the GPU matrix")
-    parser.add_argument("--compile-only", action="store_true", help="build the matrix without a GPU")
-    args = parser.parse_args()
-    if args.compile_only:
-        build(TARGETS)
-        return
+def device():
     cuda = cuda_api()
     cuda("cuInit", 0)
     name = c.create_string_buffer(256)
@@ -139,16 +132,81 @@ def main():
     cuda("cuDriverGetVersion", c.byref(driver))
     target = f"sm_{major.value}{minor.value}"
     print(name.value.decode(), target)
-    targets = sorted(set(TARGETS + [target])) if args.all_targets else [target]
-    stages = build(targets)
+    return cuda, dict(gpu=name.value.decode(), target=target, cuda_driver_api=driver.value)
+
+
+def run(cuda, info, folder, stages):
     with ExitStack() as resources:
         ctx = c.c_void_p()
         cuda("cuDevicePrimaryCtxRetain", c.byref(ctx), 0)
         resources.callback(cuda, "cuDevicePrimaryCtxRelease_v2", 0)
         cuda("cuCtxSetCurrent", ctx)
-        report = benchmark(cuda, resources, target)
-    report.update(gpu=name.value.decode(), target=target, cuda_driver_api=driver.value,
-                  build_ms=stages, warmup=20, launches_per_batch=50, seed=42)
+        report = benchmark(cuda, resources, info["target"], folder)
+    report.update(**info, build_ms=stages, warmup=20, launches_per_batch=50, seed=42)
+    return report
+
+
+def remote(header, cubins, stages):
+    from tempfile import TemporaryDirectory
+
+    cuda, info = device()
+    target = info["target"]
+    if target not in cubins:
+        raise RuntimeError(f"No cubin for {info['gpu']} ({target}), built {sorted(cubins)}")
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "vector_add.mlir").write_bytes(header)
+        (folder / (target + ".cubin")).write_bytes(cubins[target])
+        return run(cuda, info, folder, stages)
+
+
+def run_modal(gpus):
+    import modal
+
+    stages = build(TARGETS)
+    header = (BUILD / "vector_add.mlir").read_bytes().splitlines()[0] + b"\n"
+    cubins = {t: (BUILD / (t + ".cubin")).read_bytes() for t in TARGETS}
+    app = modal.App("hemoglobin-vector-add")
+    image = modal.Image.debian_slim(python_version="3.12").pip_install("numpy==2.3.5")
+    worker = app.function(image=image, timeout=300, max_containers=1)(remote)
+    calls, results = {}, {}
+    with modal.enable_output(), app.run():
+        for gpu in dict.fromkeys(gpus):
+            try:
+                calls[gpu] = worker.with_options(gpu=gpu).spawn(header, cubins, stages)
+            except Exception as e:
+                results[gpu] = {"error": repr(e)}
+        for gpu, call in calls.items():
+            try:
+                results[gpu] = call.get()
+            except Exception as e:
+                results[gpu] = {"error": repr(e)}
+    (BUILD / "modal_results.json").write_text(json.dumps(results, indent=2) + "\n")
+    failed = [gpu for gpu in results if "error" in results[gpu]]
+    for gpu in failed:
+        print(gpu, "FAILED", results[gpu]["error"])
+    if failed:
+        raise SystemExit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--all-targets", action="store_true", help="also cross-compile the GPU matrix")
+    parser.add_argument("--compile-only", action="store_true", help="build the matrix without a GPU")
+    parser.add_argument("--modal", nargs="+", metavar="GPU",
+                        help="run on billed Modal GPUs and write build/modal_results.json")
+    args = parser.parse_args()
+    if args.compile_only:
+        if args.modal:
+            parser.error("--compile-only cannot be combined with --modal")
+        build(TARGETS)
+        return
+    if args.modal:
+        return run_modal(args.modal)
+    cuda, info = device()
+    target = info["target"]
+    targets = sorted(set(TARGETS + [target])) if args.all_targets else [target]
+    report = run(cuda, info, BUILD, build(targets))
     (BUILD / "results.json").write_text(json.dumps(report, indent=2) + "\n")
 
 

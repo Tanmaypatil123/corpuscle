@@ -1,0 +1,111 @@
+{
+  "gpu": "NVIDIA B200",
+  "torch": "2.16.0+cu132",
+  "flash_attn_4": "4.0.0b45",
+  "dtype": "bf16",
+  "head_dim": 128,
+  "rows": [
+    {
+      "heads": 32,
+      "length": 2048,
+      "causal": false,
+      "largest_difference": 0.001953125,
+      "largest_output": 0.30859375,
+      "us": {
+        "blood": 70.48000022768974,
+        "authors": 86.71599999070168,
+        "torch": 216.20400249958038
+      },
+      "TFLOPs": {
+        "blood": 975.020949404054,
+        "authors": 792.4659433480397,
+        "torch": 317.8455345022272
+      }
+    },
+    {
+      "heads": 32,
+      "length": 2048,
+      "causal": true,
+      "largest_difference": 0.00390625,
+      "largest_output": 3.703125,
+      "us": {
+        "blood": 51.58800072968006,
+        "authors": 83.8479995727539,
+        "torch": 162.10400313138962
+      },
+      "TFLOPs": {
+        "blood": 666.0412863844878,
+        "authors": 409.7860240325288,
+        "torch": 211.96107254766875
+      }
+    },
+    {
+      "heads": 16,
+      "length": 8192,
+      "causal": false,
+      "largest_difference": 0.0009765625,
+      "largest_output": 0.16796875,
+      "us": {
+        "blood": 424.1520017385483,
+        "authors": 408.70000422000885,
+        "torch": 1604.088008403778
+      },
+      "TFLOPs": {
+        "blood": 1296.1292452578716,
+        "authors": 1345.1328803805416,
+        "torch": 342.72172786520605
+      }
+    },
+    {
+      "heads": 16,
+      "length": 8192,
+      "causal": true,
+      "largest_difference": 0.00390625,
+      "largest_output": 3.546875,
+      "us": {
+        "blood": 244.38799917697906,
+        "authors": 215.19199758768082,
+        "torch": 982.1880161762238
+      },
+      "TFLOPs": {
+        "blood": 1124.760249560949,
+        "authors": 1277.3611938427214,
+        "torch": 279.86281894797776
+      }
+    },
+    {
+      "heads": 8,
+      "length": 32768,
+      "causal": false,
+      "largest_difference": 0.000244140625,
+      "largest_output": 0.05859375,
+      "us": {
+        "blood": 3679.960012435913,
+        "authors": 3176.8800020217896,
+        "torch": 10982.367992401123
+      },
+      "TFLOPs": {
+        "blood": 1195.1343210908308,
+        "authors": 1384.3917643427046,
+        "torch": 400.46431827335226
+      }
+    },
+    {
+      "heads": 8,
+      "length": 32768,
+      "causal": true,
+      "largest_difference": 0.00390625,
+      "largest_output": 3.65625,
+      "us": {
+        "blood": 1902.1599888801575,
+        "authors": 1542.8600311279297,
+        "torch": 6382.972002029419
+      },
+      "TFLOPs": {
+        "blood": 1156.0664026197987,
+        "authors": 1425.2901826385203,
+        "torch": 344.5140061483643
+      }
+    }
+  ]
+}

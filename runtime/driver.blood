@@ -3,6 +3,7 @@ namespace hg_runtime
 // CUDA Driver API, 64-bit host. Opaque handles are pointer-sized.
 extern service Driver {
     fn init(flags: u32) -> i32 = "cuInit"
+    fn capability(mut major: i32, mut minor: i32, device: i32) -> i32 = "cuDeviceComputeCapability"
     fn retain(mut ctx: u64, device: i32) -> i32 = "cuDevicePrimaryCtxRetain"
     fn release(device: i32) -> i32 = "cuDevicePrimaryCtxRelease_v2"
     fn current(ctx: u64) -> i32 = "cuCtxSetCurrent"
@@ -17,6 +18,9 @@ extern service Driver {
     fn launch(f: u64, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
               shared: u32, stream: u64, params: u64, extra: u64) -> i32 = "cuLaunchKernel"
     fn sync() -> i32 = "cuCtxSynchronize"
+    fn stream(mut s: u64, flags: u32) -> i32 = "cuStreamCreate"
+    fn stream_sync(s: u64) -> i32 = "cuStreamSynchronize"
+    fn stream_destroy(s: u64) -> i32 = "cuStreamDestroy_v2"
     fn event(mut e: u64, flags: u32) -> i32 = "cuEventCreate"
     fn destroy(e: u64) -> i32 = "cuEventDestroy_v2"
     fn record(e: u64, stream: u64) -> i32 = "cuEventRecord"
@@ -24,6 +28,6 @@ extern service Driver {
     fn elapsed(mut ms: f32, start: u64, end: u64) -> i32 = "cuEventElapsedTime"
     fn clock() -> u64 = "hg_clock"
     fn frequency() -> u64 = "hg_frequency"
-    fn params(a: u64, b: u64, out: u64, n: i32) -> u64 = "hg_params"
+    fn params(values: [u64]) -> u64 = "hg_params"
     fn drop_params(p: u64) = "hg_release"
 }

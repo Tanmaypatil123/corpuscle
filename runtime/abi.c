@@ -14,20 +14,16 @@ uint64_t hg_clock(void) {
 uint64_t hg_frequency(void) { return 1000000000; }
 #endif
 
-// CUDA takes a void** whose entries must point to stable values during each call.
-// Allocate once per problem size. All CUDA calls (including launch) are in Blood.
-typedef struct {
-    void *argv[4];
-    uint64_t a, b, out;
-    int32_t n;
-} Params;
-
-uint64_t hg_params(uint64_t a, uint64_t b, uint64_t out, int32_t n) {
-    Params *p = malloc(sizeof(*p));
-    if (!p) return 0;
-    p->a = a; p->b = b; p->out = out; p->n = n;
-    p->argv[0] = &p->a; p->argv[1] = &p->b;
-    p->argv[2] = &p->out; p->argv[3] = &p->n;
-    return (uintptr_t)p;
+// Keep void** and its aligned pointees together, independent of the borrowed slice.
+uint64_t hg_params(const uint64_t *values, size_t n) {
+    if (n > SIZE_MAX / (sizeof(void *) + sizeof(uint64_t))) return 0;
+    void **argv = malloc(n * (sizeof(void *) + sizeof(uint64_t)));
+    if (!argv) return 0;
+    uint64_t *slots = (uint64_t *)(argv + n);
+    for (size_t i = 0; i < n; ++i) {
+        slots[i] = values[i];
+        argv[i] = &slots[i];
+    }
+    return (uintptr_t)argv;
 }
 void hg_release(uint64_t p) { free((void *)(uintptr_t)p); }

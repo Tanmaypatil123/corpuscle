@@ -64,6 +64,9 @@ pub fn Kernel.warp_any(mut k: Kernel, x: Val) -> Val {
     let all = k.full_warp()
     k.op(.I1, "nvvm.vote.sync any %v${all.id}, %v${x.id} -> i1")
 }
+// True in one lane of the warp. Run a warp together up to a tcgen05 MMA and elect right there. If a single thread
+// takes the whole path instead, the compiler cannot tell it is alone and wraps every MMA in a loop over lanes.
+pub fn Kernel.elect(mut k: Kernel) -> Val { k.op(.I1, "nvvm.elect.sync -> i1") }
 // Wait for a named barrier shared by `threads` threads, which must make up whole warps. Barrier 0 is the one barrier() uses.
 pub fn Kernel.barrier_of(mut k: Kernel, id: u64, threads: u64) requires id < 16 && threads % 32 == 0 {
     let which = k.int(id)

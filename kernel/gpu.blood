@@ -2,18 +2,20 @@ namespace hg.gpu
 
 // Structured GPU kernels. Ops append MLIR (arith, scf, llvm, nvvm); mlir-opt lowers and folds it.
 @derive(Copy, Eq)
-pub enum Ty { I1, I8, I32, I64, F16, BF16, F32, F16x2, BF16x2, I32x4, Global, Shared, Generic, Tensor }
+pub enum Ty { I1, I8, I32, I64, F16, BF16, F32, F16x2, BF16x2, I32x2, I32x4, Global, Shared, Generic, Tensor }
 pub fn Ty.mlir(t: Ty) -> str {
     match t {
         .I1 => "i1", .I8 => "i8", .I32 => "i32", .I64 => "i64", .F16 => "f16", .BF16 => "bf16", .F32 => "f32",
-        .F16x2 => "vector<2xf16>", .BF16x2 => "vector<2xbf16>", .I32x4 => "vector<4xi32>",
+        .F16x2 => "vector<2xf16>", .BF16x2 => "vector<2xbf16>", .I32x2 => "vector<2xi32>", .I32x4 => "vector<4xi32>",
         .Global => "!llvm.ptr<1>", .Shared => "!llvm.ptr<3>", .Generic => "!llvm.ptr", .Tensor => "!llvm.ptr<6>",
     }
 }
 pub fn Ty.bytes(t: Ty) -> u64 {
-    match t { .I1 | .I8 => 1, .F16 | .BF16 => 2, .I64 | .Global | .Shared | .Generic => 8, .I32x4 => 16, _ => 4 }
+    match t { .I1 | .I8 => 1, .F16 | .BF16 => 2, .I32x2 | .I64 | .Global | .Shared | .Generic => 8, .I32x4 => 16, _ => 4 }
 }
-pub fn Ty.pair(t: Ty) -> Ty { if t == Ty.BF16 { Ty.BF16x2 } else { Ty.F16x2 } }
+pub fn Ty.pair(t: Ty) -> Ty {
+    match t { .I32 => .I32x2, .BF16 => .BF16x2, _ => .F16x2 }
+}
 
 @derive(Copy)
 pub struct Val { id: u64, ty: Ty }
@@ -120,7 +122,10 @@ pub fn Kernel.pack(mut k: Kernel, lo: Val, hi: Val) -> Val {
     k.op(ty, "llvm.insertelement %v${hi.id}, %v${v.id}[%v${i1.id} : i32] : ${ty.mlir()}")
 }
 
-pub fn Kernel.long(mut k: Kernel, x: Val) -> Val { k.op(.I64, "arith.extsi %v${x.id} : i32 to i64") }
+pub fn Kernel.long(mut k: Kernel, x: Val) -> Val {
+    if x.ty == Ty.I64 { return x }
+    k.op(.I64, "arith.extsi %v${x.id} : i32 to i64")
+}
 
 // Eight 16-bit values as one 16-byte word, for a single wide store.
 pub fn Kernel.pack8(mut k: Kernel, x: [Val]) -> Val requires x.len() == 8 {
@@ -146,6 +151,8 @@ pub fn Kernel.aligned16(mut k: Kernel, p: Val) -> Val {
 pub fn Kernel.tid(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.tid.x : i32") }
 pub fn Kernel.block_x(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ctaid.x : i32") }
 pub fn Kernel.block_y(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ctaid.y : i32") }
+pub fn Kernel.block_z(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ctaid.z : i32") }
+pub fn Kernel.blocks_x(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.nctaid.x : i32") }
 pub fn Kernel.barrier(mut k: Kernel) { k.line("nvvm.barrier") }
 // Wait for every thread of every block in the cluster.
 pub fn Kernel.cluster_barrier(mut k: Kernel) {
@@ -192,6 +199,7 @@ pub fn Kernel.offset(mut k: Kernel, p: Val, i: Val, ty: Ty) -> Val {
     let t = p.ty.mlir()
     k.op(p.ty, "llvm.getelementptr %v${p.id}[%v${i.id}] : ($t, ${i.ty.mlir()}) -> $t, ${ty.mlir()}")
 }
+pub fn Kernel.offset_by(mut k: Kernel, p: Val, bytes: u64) -> Val { let n = k.int(bytes); k.offset(p, n, .I8) }
 pub fn Kernel.load(mut k: Kernel, p: Val, ty: Ty) -> Val {
     k.op(ty, "llvm.load %v${p.id} {alignment = ${ty.bytes()} : i64} : ${p.ty.mlir()} -> ${ty.mlir()}")
 }
@@ -255,18 +263,22 @@ pub fn Kernel.ldmatrix(mut k: Kernel, p: Val, transpose: bool) -> [Val; 4] {
     [k.op(.I32, "llvm.extractvalue %v${r.id}[0] : $ty"), k.op(.I32, "llvm.extractvalue %v${r.id}[1] : $ty"),
      k.op(.I32, "llvm.extractvalue %v${r.id}[2] : $ty"), k.op(.I32, "llvm.extractvalue %v${r.id}[3] : $ty")]
 }
-// Tensor core C += A*B on a 16x8 tile with k=16.
+// Tensor core C += A*B on a 16x8 tile with 32 bytes along k.
 pub fn Kernel.mma(mut k: Kernel, ty: Ty, a: [Val], b: [Val], c: [Reg]) requires a.len() == 4 && b.len() == 2 && c.len() == 4 {
-    let kind = if ty == Ty.BF16 { "bf16" } else { "f16" }
-    let word = if ty == Ty.BF16 { Ty.I32 } else { Ty.F16x2 }
+    let kind = match ty { .I8 => "s8", .BF16 => "bf16", _ => "f16" }
+    let overflow = if ty == Ty.I8 { "intOverflowBehavior = #nvvm.mma_int_overflow<wrapped>, " } else { "" }
+    let depth = 32 / ty.bytes()
+    let acc = c[0].ty
+    let t = acc.mlir()
+    let word = if ty == Ty.F16 { Ty.F16x2 } else { Ty.I32 }
     let ops: Vec<str> = []
-    for x in a { let v = if ty == Ty.BF16 { x } else { k.bitcast(x, word) }; ops.push("%v${v.id}") }
-    for x in b { let v = if ty == Ty.BF16 { x } else { k.bitcast(x, word) }; ops.push("%v${v.id}") }
+    for x in a { let v = if x.ty == word { x } else { k.bitcast(x, word) }; ops.push("%v${v.id}") }
+    for x in b { let v = if x.ty == word { x } else { k.bitcast(x, word) }; ops.push("%v${v.id}") }
     for r in c { let v = k.get(r); ops.push("%v${v.id}") }
-    let out = "!llvm.struct<(f32, f32, f32, f32)>"
-    let d = k.op(.F32, "nvvm.mma.sync A[${ops[0]}, ${ops[1]}, ${ops[2]}, ${ops[3]}] B[${ops[4]}, ${ops[5]}] C[${ops[6]}, ${ops[7]}, ${ops[8]}, ${ops[9]}] {layoutA = #nvvm.mma_layout<row>, layoutB = #nvvm.mma_layout<col>, multiplicandAPtxType = #nvvm.mma_type<$kind>, multiplicandBPtxType = #nvvm.mma_type<$kind>, shape = #nvvm.shape<m = 16, n = 8, k = 16>} : (${word.mlir()}, ${word.mlir()}, f32) -> $out")
+    let out = "!llvm.struct<($t, $t, $t, $t)>"
+    let d = k.op(acc, "nvvm.mma.sync A[${ops[0]}, ${ops[1]}, ${ops[2]}, ${ops[3]}] B[${ops[4]}, ${ops[5]}] C[${ops[6]}, ${ops[7]}, ${ops[8]}, ${ops[9]}] {layoutA = #nvvm.mma_layout<row>, layoutB = #nvvm.mma_layout<col>, multiplicandAPtxType = #nvvm.mma_type<$kind>, multiplicandBPtxType = #nvvm.mma_type<$kind>, ${overflow}shape = #nvvm.shape<m = 16, n = 8, k = $depth>} : (${word.mlir()}, ${word.mlir()}, $t) -> $out")
     for i in 0..4 {
-        let v = k.op(.F32, "llvm.extractvalue %v${d.id}[$i] : $out")
+        let v = k.op(acc, "llvm.extractvalue %v${d.id}[$i] : $out")
         k.set(c[i], v)
     }
 }
