@@ -78,6 +78,15 @@ class Cuda:
              (c.c_uint32 * 2)(1, 1), 0, 3, 3, 0)
         return self.upload(np.frombuffer(c.string_at(aligned, 128), np.uint8))
 
+    def head_map(self, p, kind, batch, heads, rows, pitches):
+        """A TMA view of (batch, heads, rows, 128) in boxes of 128 rows x 64. pitches are the row, head and batch strides."""
+        raw = (c.c_uint64 * 24)()
+        aligned = (c.addressof(raw) + 63) // 64 * 64
+        self("cuTensorMapEncodeTiled", c.c_void_p(aligned), {"f16": 6, "bf16": 9}[kind], 4, p,
+             (c.c_uint64 * 4)(128, rows, heads, batch), (c.c_uint64 * 3)(*[x * 2 for x in pitches]),
+             (c.c_uint32 * 4)(64, 128, 1, 1), (c.c_uint32 * 4)(1, 1, 1, 1), 0, 3, 3, 0)
+        return self.upload(np.frombuffer(c.string_at(aligned, 128), np.uint8))
+
     def free(self, *ptrs):
         for p in ptrs:
             self("cuMemFree_v2", p)
@@ -97,7 +106,7 @@ class Kernel:
     def launch(self, grid, *args):
         values = [a if isinstance(a, c.c_void_p) else c.c_int(a) for a in args]
         params = (c.c_void_p * len(values))(*(c.addressof(v) for v in values))
-        self.cuda("cuLaunchKernel", self.fn, *grid, 1, self.block, 1, 1, self.smem, None, params, None)
+        self.cuda("cuLaunchKernel", self.fn, *(*grid, 1)[:3], self.block, 1, 1, self.smem, None, params, None)
 
     def time_us(self, grid, *args, warmup=5, trials=15, batch=5):
         for _ in range(warmup):
@@ -131,7 +140,11 @@ def decode(x, kind):
 
 
 def pitched(x, pitch, kind):
-    """Pad rows with NaN so reading past a row poisons the result."""
+    """Poison the padding between rows."""
+    if kind == "i8":
+        full = np.full((x.shape[0], pitch), -91, np.int8)
+        full[:, :x.shape[1]] = x
+        return full
     full = np.full((x.shape[0], pitch), np.nan, np.float32)
     full[:, :x.shape[1]] = x
     return encode(full, kind)
@@ -193,6 +206,10 @@ def large_transpose(cuda, kernel):
     return "pass"
 
 
+def i8_matrices(rng, m, n, k):
+    return [rng.integers(-128, 128, shape, dtype=np.int8) for shape in ((m, k), (k, n))]
+
+
 class Gemm:
     """Launch c = a @ b through whichever interface the kernel has. a, b and out are arrays or device pointers."""
 
@@ -201,7 +218,8 @@ class Gemm:
         pa, pb, self.pc = [x if isinstance(x, c.c_void_p) else self.own(cuda.upload(x)) for x in (a, b, out)]
         if 0 in (m, n):
             return
-        size = 4 if kind == "f32" else 2
+        size = {"i8": 1, "f32": 4}.get(kind, 2)
+        out_size = 4 if kind == "i8" else size
         tile_m, tile_n = kernel.tile_m, kernel.tile_n
         # A TMA view cannot be empty. With k = 0 the kernel never reads it.
         map_b = self.own(cuda.tensor_map(pb, kind, max(k, 1), n, ldb, 64)) if kernel.tma else None
@@ -209,7 +227,7 @@ class Gemm:
         for row in range(0, m, grid_rows * tile_m):
             rows = min(m - row, grid_rows * tile_m)
             grid = up(n, tile_n) * kernel.cluster, up(rows, tile_m)
-            a_row, c_row = shifted(pa, row * lda * size), shifted(self.pc, row * ldc * size)
+            a_row, c_row = shifted(pa, row * lda * size), shifted(self.pc, row * ldc * out_size)
             if kernel.tma:
                 map_a = self.own(cuda.tensor_map(a_row, kind, rows, max(k, 1), lda, 128))
                 self.calls.append((grid, map_a, map_b, c_row, rows, n, k, ldc))
@@ -234,10 +252,11 @@ class Gemm:
 
 
 def multiply(cuda, kernel, kind, a, b, pad=5, **opts):
-    """Run one case with NaN-padded inputs and a guarded output. An odd pad leaves output rows unaligned."""
+    """Run one case with poisoned inputs and a guarded output. An odd pad leaves output rows unaligned."""
     (m, k), n = a.shape, b.shape[1]
-    lda, ldb, ldc = up(k, 8) * 8 + 8, up(n, 8) * 8 + 16, n + pad
-    out = guarded(m, ldc, encode(np.zeros(1), kind).dtype)
+    word = 16 if kind == "i8" else 8
+    lda, ldb, ldc = up(k, word) * word + word, up(n, word) * word + 2 * word, n + pad
+    out = guarded(m, ldc, np.int32 if kind == "i8" else encode(np.zeros(1), kind).dtype)
     g = Gemm(cuda, kernel, kind, m, n, k, lda, ldb, ldc, pitched(a, lda, kind), pitched(b, ldb, kind), out, **opts)
     try:
         return g.result()
@@ -308,11 +327,14 @@ def wide_pitch(cuda, kernel, kind):
     return "pass"
 
 
+# Empty k, many trips around the staging ring, several launches and aligned output rows.
+GEMM_SHAPES = [(1, 1, 1), (16, 16, 16), (17, 5, 9), (128, 128, 64), (129, 127, 65), (64, 300, 200),
+               (300, 200, 513), (130, 257, 0), (129, 257, 8193), (1100, 40, 70), (600, 584, 130)]
+
+
 def test_gemm(cuda, kernel, kind, bench):
     rng = np.random.default_rng(11)
-    # The last four cover empty k, many trips around the staging ring, several launches, and aligned output rows.
-    shapes = [(1, 1, 1), (16, 16, 16), (17, 5, 9), (128, 128, 64), (129, 127, 65), (64, 300, 200), (300, 200, 513),
-              (130, 257, 0), (129, 257, 8193), (1100, 40, 70), (600, 584, 130)]
+    shapes = GEMM_SHAPES
     failures = []
 
     def case(label, test):
@@ -350,6 +372,76 @@ def test_gemm(cuda, kernel, kind, bench):
     us = kernel.time_us(*g.calls[0])
     g.close()
     return dict(cases=len(shapes) + 2, large=large, wide=wide, scaled_error=err, size=f"{s}^3", us=us, TFLOPs=2 * s**3 / us / 1e6)
+
+
+def large_i8(cuda, kernel, which, rows, pitch):
+    """Cross 2^31 elements in a copy pass or in a single stride. Only allocate through the last row."""
+    m, n, k = (rows, 7, 8) if which != "b" else (8, 7, rows)
+    size = 4 if which == "c" else 1
+    big = cuda.filled(((rows - 1) * pitch + 32) * size)
+    if not big:
+        return "skipped: memory"
+    try:
+        rng = np.random.default_rng(6)
+        a, b = i8_matrices(rng, m, n, k)
+        want = (a.astype(np.int64) @ b.astype(np.int64)).astype(np.int32)
+        lda = pitch if which == "a" else up(k, 16) * 16 + 16
+        ldb = pitch if which == "b" else 32
+        ldc = pitch if which == "c" else n + 5
+        if which != "c":
+            for i, line in enumerate(a if which == "a" else b):
+                cuda("cuMemcpyHtoD_v2", shifted(big, i * pitch), c.c_void_p(line.ctypes.data), c.c_size_t(line.nbytes))
+        pa = big if which == "a" else pitched(a, lda, "i8")
+        pb = big if which == "b" else pitched(b, ldb, "i8")
+        out = big if which == "c" else guarded(m, ldc, np.int32)
+        g = Gemm(cuda, kernel, "i8", m, n, k, lda, ldb, ldc, pa, pb, out)
+        try:
+            if which == "c":
+                g.launch()
+                got = np.stack([cuda.download(shifted(big, i * pitch * size), np.empty(32, np.int32)) for i in range(m)])
+            else:
+                got = g.result()
+            check(got, want, f"gemm i8 {which} pitch {pitch}")
+        finally:
+            g.close()
+    finally:
+        cuda.free(big)
+    return "pass"
+
+
+def test_i8(cuda, kernel, bench):
+    rng = np.random.default_rng(11)
+    shapes = GEMM_SHAPES + [(256, 128, 128), (257, 129, 129), (2, 2, 131073)]
+    for m, n, k in shapes:
+        a, b = i8_matrices(rng, m, n, k)
+        if k == 1:
+            a[0, 0] = b[0, 0] = -128
+        if k == 131073:
+            # A partial sum reaches 2^31 before the last term brings it back into range.
+            a[0] = -128
+            b[:, 0], b[:, 1] = -128, 127
+            a[0, -1] = 1
+        opts = {1100: dict(grid_rows=2), 600: dict(pad=8)}.get(m, {})
+        want = a.astype(np.int64) @ b.astype(np.int64)
+        got = multiply(cuda, kernel, "i8", a, b, **opts)
+        check(got, want.astype(np.int32), f"gemm i8 {m}x{n}x{k}")
+    large = {x: large_i8(cuda, kernel, x, 257, 2**23 + 16) for x in "abc"}
+    jumps = {x: large_i8(cuda, kernel, x, 33, 2**26 + 16) for x in "ab"}
+    wide = {x: large_i8(cuda, kernel, x, 2, 2**31 + 16) for x in "abc"}
+    s = bench
+    a, b = i8_matrices(rng, s, s, s)
+    g = Gemm(cuda, kernel, "i8", s, s, s, s, s, s, a, b, np.zeros((s, s), np.int32))
+    try:
+        us = kernel.time_us(*g.calls[0])
+        # Sample the timed product across block boundaries.
+        rows = [0, s // 2, s - 1]
+        want = a[rows].astype(np.int64) @ b[:, ::127].astype(np.int64)
+        for i, row in enumerate(rows):
+            got = cuda.download(shifted(g.pc, row * s * 4), np.empty(s, np.int32))
+            np.testing.assert_array_equal(got[::127], want[i])
+    finally:
+        g.close()
+    return dict(cases=len(shapes), large=large, jumps=jumps, wide=wide, size=f"{s}^3", us=us, TOPS=2 * s**3 / us / 1e6)
 
 
 def test_softmax(cuda, kernel):
@@ -416,6 +508,91 @@ def test_chain(cuda, kernel, kind):
     return dict(cases=len(shapes))
 
 
+def attention(q, k, v, causal):
+    """Reference in float64. Rows that see no key give zeros."""
+    s = q.astype(np.float64) @ k.swapaxes(-1, -2).astype(np.float64) / np.sqrt(q.shape[-1])
+    if causal:
+        s = np.where(np.tri(*s.shape[-2:], dtype=bool), s, -np.inf)
+    if not k.shape[-2]:
+        return np.zeros(q.shape), np.zeros(q.shape)
+    p = np.exp(s - s.max(-1, keepdims=True))
+    p /= p.sum(-1, keepdims=True)
+    return p @ v, p @ abs(v.astype(np.float64))
+
+
+def run_fa4(cuda, kernel, kind, q, k, v, causal):
+    """Launch with NaN between rows and between heads, and check nothing outside the output changes."""
+    (b, h, m, d), n = q.shape, k.shape[2]
+    row = d + 16
+
+    def pad(x):
+        full = np.full((b, h, x.shape[2] + 1, row), np.nan, np.float32)
+        full[:, :, :x.shape[2], :d] = x
+        return encode(full, kind)
+
+    out = np.empty((b, h, m + 1, row), np.float16 if kind == "f16" else np.uint16)
+    out.view(np.uint8)[:] = GUARD
+    ptrs = [cuda.upload(x) for x in (pad(q), pad(k), pad(v), out)]
+    maps = [cuda.head_map(p, kind, b, h, max(rows, 1), (row, (rows + 1) * row, h * (rows + 1) * row))
+            for p, rows in zip(ptrs, (m, n, n, m))]
+    kernel.launch((up(m, 128), h, b), *maps, m, n, int(causal))
+    cuda.finish()
+    got = cuda.download(ptrs[3], out)
+    cuda.free(*ptrs, *maps)
+    edges = got.copy()
+    edges[:, :, :m, :d].view(np.uint8)[:] = GUARD
+    if (edges.view(np.uint8) != GUARD).any():
+        raise AssertionError("wrote outside the output")
+    return decode(got[:, :, :m, :d], kind)
+
+
+def test_fa4(cuda, kernel, kind):
+    rng, d, worst, failures = np.random.default_rng(17), 128, 0, []
+    eps = {"f16": 2**-11, "bf16": 2**-8}[kind]
+    # scale sharpens the softmax. rising makes later keys match better, so every tile corrects the output.
+    cases = [(1, 1, 1, 1, 1, ""), (1, 1, 128, 128, 1, ""), (1, 2, 129, 127, 1, ""), (2, 3, 300, 1000, 1, ""), (1, 1, 200, 0, 1, ""),
+             (1, 2, 1000, 1000, 3, ""), (1, 1, 700, 3000, 1, "rising"), (1, 1, 256, 2000, 1, "falling"), (1, 1, 300, 1500, 1, "mixed"),
+             (1, 1, 200, 8200, 1, "")]
+    for b, h, m, n, scale, trend in cases:
+        q, k, v = [rng.standard_normal((b, h, rows, d)) for rows in (m, n, n)]
+        q *= scale
+        if trend:
+            way = rng.standard_normal(d)
+            q = q * 0.3 + way
+            if trend == "mixed":  # Neighbouring rows rise and fall, so only some lanes of a warp correct.
+                q[:, :, ::2] -= 2 * way
+            slope = np.linspace(-1, 1, n)[:, None] * (-2 if trend == "falling" else 2)
+            k = k * 0.3 + slope * way
+        q, k, v = [decode(encode(x.astype(np.float32), kind), kind) for x in (q, k, v)]
+        for causal in (False, True):
+            label = f"fa4 {kind} {b}x{h}x{m}x{n} {trend} causal={causal}"
+            try:
+                got = run_fa4(cuda, kernel, kind, q, k, v, causal)
+            except AssertionError as e:
+                failures.append(f"{label}: {e}")
+                continue
+            want, size = attention(q, k, v, causal)
+            # Rounding p and then o each cost up to eps of the weighted size of v. Scores add FP32 error.
+            peak = float((abs(q).max() * abs(k).max(initial=0)) * d / np.sqrt(d))
+            err = float((abs(got - want) / np.maximum(size, 1e-30)).max()) if n else float(abs(got).max())
+            if not err <= 2.5 * eps + peak * 2**-20:
+                bad = np.argwhere(abs(got - want) > 2.5 * eps * size)
+                failures.append(f"{label}: error {err:.3g}, {len(bad)} wrong, first {bad[:2].tolist()}")
+            else:
+                worst = max(worst, err)
+    if failures:
+        raise AssertionError("; ".join(failures))
+    timed = {}
+    for s, h in ((2048, 32), (8192, 16), (32768, 8)):
+        x = [cuda.upload(encode(rng.standard_normal((1, h, s, d), dtype=np.float32), kind)) for _ in range(4)]
+        maps = [cuda.head_map(p, kind, 1, h, s, (d, s * d, h * s * d)) for p in x]
+        for causal in (0, 1):
+            us = kernel.time_us((s // 128, h, 1), *maps, s, s, causal)
+            timed[f"{'causal' if causal else 'full'} {h}x{s}"] = dict(us=us, TFLOPs=4 * h * s * s * d / (2 if causal else 1) / us / 1e6)
+        cuda.free(*x, *maps)
+    return dict(cases=2 * len(cases), scaled_error=worst, timed=timed, TFLOPs=timed["full 8x32768"]["TFLOPs"])
+
+
 def test_peak(cuda, kernel):
     out, blocks, iters = cuda.upload(np.zeros(256, np.float32)), 2048, 2000
     us = kernel.time_us((blocks, 1), out, iters, warmup=2, trials=5, batch=1)
@@ -434,7 +611,10 @@ TESTS = {
     "chain_wgmma_bf16": (90, lambda c_, k: test_chain(c_, k, "bf16")),
     "chain_tcgen05_f16": (100, lambda c_, k: test_chain(c_, k, "f16")),
     "chain_tcgen05_bf16": (100, lambda c_, k: test_chain(c_, k, "bf16")),
+    "fa4_f16": (100, lambda c_, k: test_fa4(c_, k, "f16")),
+    "fa4_bf16": (100, lambda c_, k: test_fa4(c_, k, "bf16")),
     "gemm_fma": (75, lambda c_, k: test_gemm(c_, k, "f32", 2048)),
+    "gemm_mma_i8": (80, lambda c_, k: test_i8(c_, k, 8192)),
     "gemm_mma_f16": (80, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
     "gemm_mma_bf16": (80, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
     "gemm_wgmma_f16": (90, lambda c_, k: test_gemm(c_, k, "f16", 8192)),

@@ -1,0 +1,464 @@
+namespace hg.kernels
+
+// FlashAttention-4 forward pass for sm_100a: o = softmax(q * k^T / sqrt(128)) * v with head dimension 128.
+//
+// One block computes 128 rows of one head, and keys and values stream past in tiles of 128. For each tile
+//   issuer   scores = q * k^T                                     into tensor memory
+//   softmax  p = 2^(scores - top), and each row's sum of p        two warpgroups, taking turns
+//            o *= 2^(old top - top), only where a row's top rose
+//   issuer   o += p * v
+// Ten warps leave each thread 168 registers, so a lane can hold its 128 scores at once. A warpgroup copies them out
+// of tensor memory first and says so, and the issuer replaces them with the scores for its next tile, two ahead,
+// while it works.
+//
+// A row's top only follows its maximum when that rises by more than RISE, so most tiles need no correction.
+// Until then p can reach 2^RISE, which 16-bit floats still hold.
+const HEAD: u64 = 128
+const RISE: u64 = 8
+// Tensor memory columns: scores of even and odd tiles, the output, then their 16-bit p.
+const O_AT: u64 = 256
+const P_AT: u64 = 384
+
+struct Turns { scored: hg.gpu.Val, read: hg.gpu.Val, topped: hg.gpu.Val, ready: hg.gpu.Val, done: hg.gpu.Val, summed: hg.gpu.Val }
+fn turns(mut k: hg.gpu.Kernel) -> Turns {
+    let bars = k.shared(10 * 8)
+    let at = [k.offset_by(bars, i * 8) for i in [0u64, 2, 4, 6, 8, 9]]
+    Turns { scored: at[0], read: at[1], topped: at[2], ready: at[3], done: at[4], summed: at[5] }
+}
+fn Turns.init(b: Turns, mut k: hg.gpu.Kernel) {
+    for i in 0..2u64 {
+        let scored = k.offset_by(b.scored, i * 8)
+        k.mbar_init(scored, 1)
+        let read = k.offset_by(b.read, i * 8)
+        k.mbar_init(read, 128)
+        let topped = k.offset_by(b.topped, i * 8)
+        k.mbar_init(topped, 128)
+        let ready = k.offset_by(b.ready, i * 8)
+        k.mbar_init(ready, 128)
+    }
+    k.mbar_init(b.done, 1)
+    k.mbar_init(b.summed, 256)
+}
+// A barrier only remembers whether an odd or even number of phases completed, so nobody may fall two behind.
+// Separate barriers for even and odd tiles ensure that, since tile t + 2 waits for t everywhere. Returns the one for tile
+// t, and its parity.
+fn turn(mut k: hg.gpu.Kernel, bars: hg.gpu.Val, t: hg.gpu.Val) -> (hg.gpu.Val, hg.gpu.Val) {
+    let which = k.remi(t, 2)
+    let lap = k.divi(t, 2)
+    (k.offset(bars, which, .I64), k.remi(lap, 2))
+}
+
+// Hide the scores of a lane's row past its visible columns. The minimum with (seen - column) * 2^100, where seen is
+// half less than the visible count, leaves visible scores alone and puts hidden ones below the lowest top. A
+// comparison per column would need far more predicates than a thread has.
+fn hide(mut k: hg.gpu.Kernel, x: [hg.gpu.Reg], room: hg.gpu.Val) {
+    let columns = k.to_float(room)
+    let half = k.real("-0.5")
+    let seen = k.fadd(columns, half)
+    let up = k.real("1.2676506e30")
+    let down = k.real("-1.2676506e30")
+    let cap = k.fmul(seen, up)
+    for j in 0..x.len() {
+        let col = k.real("$j.0")
+        let bound = k.fma(col, down, cap)
+        let old = k.get(x[j])
+        let new = k.fmin(old, bound)
+        k.set(x[j], new)
+    }
+}
+// Store p = 2^(score * scale - top), rounded to 16 bits for the next MMA, and return its FP32 sum.
+fn weigh(mut k: hg.gpu.Kernel, ty: hg.gpu.Ty, x: [hg.gpu.Reg], scale: hg.gpu.Val, top: hg.gpu.Val, to: hg.gpu.Val, row: hg.gpu.Val) -> hg.gpu.Val {
+    let total = k.zero(.F32)
+    let down = k.fsub(total, top)
+    for part in 0..4u64 {
+        let words: Vec<hg.gpu.Val> = []
+        for i in 0..16u64 {
+            let both: Vec<hg.gpu.Val> = []
+            for j in 0..2u64 {
+                let score = k.get(x[part * 32 + i * 2 + j])
+                let e = k.fma(score, scale, down)
+                both.push(k.exp2(e))
+            }
+            let two = k.fadd(both[0], both[1])
+            total = k.fadd(total, two)
+            let lo = k.narrow(both[0], ty)
+            let hi = k.narrow(both[1], ty)
+            let word = k.pack(lo, hi)
+            words.push(k.bitcast(word, .I32))
+        }
+        let at = k.tmem_at(to, row, part * 16)
+        k.tmem_store(at, words)
+    }
+    total
+}
+
+// q, k, v and o are tensor maps over (batch, head, row, 128) with boxes of 128 rows by 64 columns. The grid is
+// (m / 128, heads, batch). With causal set, row i only sees columns up to i. Rows that see nothing give zeros.
+// Every q * k^T must stay within 2^25, where rounding the top still leaves p far from overflow.
+pub fn fa4(ty: hg.gpu.Ty) -> str {
+    let name = if ty == hg.gpu.Ty.BF16 { "fa4_bf16" } else { "fa4_f16" }
+    let k = hg.gpu.kernel(name, 320, 128, 128)
+    let s = stream(mut k)
+    let causal = k.param(.I32)
+    let zero = k.int(0)
+    let blank = k.zero(.F32)
+    let tid = k.tid()
+    let warp = k.divi(tid, 32)
+    let team = k.divi(tid, 128)
+    let row = k.remi(tid, 128)
+    let team_warp = k.remi(warp, 4)
+    let warp_row = k.muli(team_warp, 32)
+    // Last rows first. Causal blocks further down see more columns, and starting with the longest leaves short ones
+    // to fill in at the end.
+    let from_end = k.block_x()
+    let across = k.blocks_x()
+    let after = k.sub(across, from_end)
+    let one = k.int(1)
+    let bx = k.sub(after, one)
+    let head = k.block_y()
+    let batch = k.block_z()
+    let row0 = k.muli(bx, 128)
+    // The columns this block needs, and those this lane's row may see.
+    let is_causal = k.lt(zero, causal)
+    let end_row = k.addi(row0, 128)
+    let seen = k.bin("minsi", end_row, s.n)
+    let columns = k.select(is_causal, seen, s.n)
+    let round = k.addi(columns, 127)
+    let tiles = k.divi(round, 128)
+    let past = k.add(row0, row)
+    let next = k.addi(past, 1)
+    let mine = k.bin("minsi", next, s.n)
+    let limit = k.select(is_causal, mine, s.n)
+
+    let sq = k.shared(2 * TILE)
+    let sk = k.shared(STAGES * 2 * TILE)
+    let sv = k.shared(STAGES * 2 * TILE)
+    let tops = k.shared(2 * 128 * 4)
+    let once = k.pipe(1)
+    // Separate, so that a tile of keys makes room for the next as soon as its scores are done.
+    let keys = k.pipe(STAGES)
+    let values = k.pipe(STAGES)
+    let bars = turns(mut k)
+    let cell = k.shared(4)
+    let first = k.eq(tid, zero)
+    k.when(first) { mut k =>
+        once.init(mut k, 1)
+        keys.init(mut k, 1)
+        values.init(mut k, 1)
+        bars.init(mut k)
+        k.mbar_publish()
+    }
+    let first_warp = k.eq(warp, zero)
+    k.when(first_warp) { mut k =>
+        k.tmem_alloc(cell, 512)
+        k.tcgen05_fence(true)
+    }
+    k.barrier()
+    k.tcgen05_fence(false)
+    // The block owns all 512 columns, so they start at 0. A constant keeps MMA addresses uniform.
+    let base = zero
+
+    let feeder_id = k.int(288)
+    let feeder = k.eq(tid, feeder_id)
+    k.when(feeder) { mut k =>
+        let sixty_four = k.int(64)
+        let q_in = once.stage(mut k, zero)
+        q_in.acquire(mut k, 2 * TILE)
+        let right = k.offset_by(sq, TILE)
+        k.tma_load(sq, s.q, [zero, row0, head, batch], q_in.full)
+        k.tma_load(right, s.q, [sixty_four, row0, head, batch], q_in.full)
+        // In the order the issuer needs them: k is two tiles ahead of v.
+        for i in 0..2u64 {
+            let t = k.int(i)
+            let some = k.lt(t, tiles)
+            k.when(some) { mut k => feed(mut k, s.k, keys, sk, t, head, batch) }
+        }
+        k.loop_to(tiles) { mut k, t =>
+            feed(mut k, s.v, values, sv, t, head, batch)
+            let ahead = k.addi(t, 2)
+            let more = k.lt(ahead, tiles)
+            k.when(more) { mut k => feed(mut k, s.k, keys, sk, ahead, head, batch) }
+        }
+    }
+
+    let issuer_warp = k.int(8)
+    let issuer = k.eq(warp, issuer_warp)
+    k.when(issuer) { mut k =>
+        let q_in = once.stage(mut k, zero)
+        q_in.ready(mut k)
+        for i in 0..2u64 {
+            let t = k.int(i)
+            let some = k.lt(t, tiles)
+            k.when(some) { mut k => score(mut k, ty, base, sq, sk, keys, bars, t) }
+        }
+        k.loop_to(tiles) { mut k, t =>
+            let ahead = k.addi(t, 2)
+            let more = k.lt(ahead, tiles)
+            k.when(more) { mut k =>
+                let (read, parity) = turn(mut k, bars.read, t)
+                k.mbar_wait(read, parity)
+                k.tcgen05_fence(false)
+                score(mut k, ty, base, sq, sk, keys, bars, ahead)
+            }
+            let st = values.stage(mut k, t)
+            st.ready(mut k)
+            let (ready, parity) = turn(mut k, bars.ready, t)
+            k.mbar_wait(ready, parity)
+            k.tcgen05_fence(false)
+            mix(mut k, ty, base, sv, st, t)
+        }
+        let one = k.elect()
+        k.when(one) { mut k => k.tcgen05_commit(bars.done) }
+    }
+
+    // Below any score and above any hidden one. Finite, so differences of tops are never NaN.
+    let floor = k.real("-1.0e28")
+    let last_tops = k.offset_by(sv, 1024)
+    let two = k.int(2)
+    let softmaxes = k.lt(team, two)
+    k.when(softmaxes) { mut k =>
+        let odd = k.muli(team, 128)
+        let scores = k.add(base, odd)
+        let half = k.muli(team, 64)
+        let p_first = k.add(base, half)
+        let p_base = k.addi(p_first, P_AT)
+        let one = k.int(1)
+        let other = k.sub(one, team)
+        // log2(e) / sqrt(128)
+        let scale = k.real("0.127517432")
+        let sum = k.reg(blank)
+        let sum_top = k.reg(floor)
+        k.loop(team, tiles, 2) { mut k, t =>
+            let (scored, parity) = turn(mut k, bars.scored, t)
+            k.mbar_wait(scored, parity)
+            k.tcgen05_fence(false)
+            let x: Vec<hg.gpu.Reg> = []
+            for part in 0..4u64 {
+                let p = k.tmem_at(scores, warp_row, part * 32)
+                for v in k.tmem_load(p, 32) { x.push(k.reg(v)) }
+            }
+            k.tcgen05_fence(true)
+            let (read, _) = turn(mut k, bars.read, t)
+            k.mbar_arrive(read)
+            let col0 = k.muli(t, 128)
+            let room = k.sub(limit, col0)
+            let whole = k.int(128)
+            let cut = k.lt(room, whole)
+            k.when(cut) { mut k => hide(mut k, x, room) }
+            let best = floor
+            for r in x { let v = k.get(r); best = k.fmax(best, v) }
+            let high = k.fmul(best, scale)
+
+            // The other warpgroup's top for the tile before.
+            let before = k.reg(floor)
+            let later = k.lt(zero, t)
+            let last = k.sub(t, one)
+            k.when(later) { mut k =>
+                let (topped, parity) = turn(mut k, bars.topped, last)
+                k.mbar_wait(topped, parity)
+                let p = row_at(mut k, tops, other, row)
+                let v = k.load(p, .F32)
+                k.set(before, v)
+            }
+            let old = k.get(before)
+            let margin = k.real("$RISE.0")
+            let bar = k.fadd(old, margin)
+            let rose = k.flt(bar, high)
+            let top = k.select(rose, high, old)
+            let p = row_at(mut k, tops, team, row)
+            k.store(p, top)
+            let (topped, top_parity) = turn(mut k, bars.topped, t)
+            k.mbar_arrive(topped)
+
+            // The MMA of tile t - 2 must have read its p before this replaces it. That also keeps ready from completing
+            // twice before the issuer looks.
+            let third = k.le(two, t)
+            k.when(third) { mut k =>
+                let earlier = k.sub(t, two)
+                let st = values.stage(mut k, earlier)
+                k.mbar_wait(st.empty, st.parity)
+                k.tcgen05_fence(false)
+            }
+            let new = weigh(mut k, ty, x, scale, top, p_base, warp_row)
+            let was = k.get(sum_top)
+            let drop = k.fsub(was, top)
+            let shrink = k.exp2(drop)
+            let had = k.get(sum)
+            let kept = k.fma(had, shrink, new)
+            k.set(sum, kept)
+            k.set(sum_top, top)
+
+            // Tensor-memory access is collective, so a warp corrects all its rows or none.
+            let stale = k.and(rose, later)
+            let any = k.warp_any(stale)
+            k.when(any) { mut k =>
+                let st = values.stage(mut k, last)
+                k.mbar_wait(st.empty, st.parity)
+                k.tcgen05_fence(false)
+                let drop = k.fsub(old, top)
+                let shrink = k.exp2(drop)
+                for part in 0..4u64 {
+                    let p = k.tmem_at(base, warp_row, O_AT + part * 32)
+                    let y: Vec<hg.gpu.Val> = []
+                    for v in k.tmem_load(p, 32) { y.push(k.fmul(v, shrink)) }
+                    k.tmem_store(p, y)
+                }
+            }
+            k.tcgen05_fence(true)
+            let (ready, ready_parity) = turn(mut k, bars.ready, t)
+            k.mbar_arrive(ready)
+        }
+        // Once every MMA is done the stages are free, so they carry the sums between the warpgroups.
+        k.mbar_wait(bars.done, zero)
+        k.tcgen05_fence(false)
+        let p = row_at(mut k, sv, team, row)
+        let mine = k.get(sum)
+        k.store(p, mine)
+        let q = row_at(mut k, last_tops, team, row)
+        let last = k.get(sum_top)
+        k.store(q, last)
+        k.mbar_arrive(bars.summed)
+    }
+
+    let finishes = k.eq(team, zero)
+    k.when(finishes) { mut k =>
+        k.mbar_wait(bars.summed, zero)
+        let sums: Vec<hg.gpu.Val> = []
+        let ends: Vec<hg.gpu.Val> = []
+        for i in 0..2u64 {
+            let which = k.int(i)
+            let p = row_at(mut k, sv, which, row)
+            sums.push(k.load(p, .F32))
+            let q = row_at(mut k, last_tops, which, row)
+            ends.push(k.load(q, .F32))
+        }
+        let last = k.fmax(ends[0], ends[1])
+        let total = blank
+        for i in 0..2u64 {
+            let drop = k.fsub(ends[i], last)
+            let shrink = k.exp2(drop)
+            total = k.fma(sums[i], shrink, total)
+        }
+        // A row that saw any key has a sum of at least 1, from the key that set its top.
+        let least = k.real("0.5")
+        let sees = k.flt(least, total)
+        let one = k.real("1.0")
+        let safe = k.select(sees, total, one)
+        let inverse = k.rcp(safe)
+        // q is no longer needed, so its memory holds the result for the TMA store.
+        let sixty_four = k.int(64)
+        let step = k.int(1)
+        for part in 0..4u64 {
+            let p = k.tmem_at(base, warp_row, O_AT + part * 32)
+            let x = k.tmem_load(p, 32)
+            let panel = k.offset_by(sq, part / 2 * TILE)
+            let tile = hg.gpu.Tensor { ptr: panel, ty, stride: [sixty_four, step], swizzle: hg.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
+            for q in 0..4u64 {
+                let eight: Vec<hg.gpu.Val> = []
+                for j in 0..8u64 {
+                    let y = k.fmul(x[q * 8 + j], inverse)
+                    let v = k.select(sees, y, blank)
+                    eight.push(k.narrow(v, ty))
+                }
+                let word = k.pack8(eight)
+                let c = k.int(part % 2 * 32 + q * 8)
+                let to = k.at(tile, [row, c])
+                k.store(to, word)
+            }
+        }
+        k.tma_fence()
+        k.barrier_of(1, 128)
+        let leader = k.eq(row, zero)
+        k.when(leader) { mut k =>
+            let right = k.offset_by(sq, TILE)
+            k.tma_store(s.o, sq, [zero, row0, head, batch])
+            k.tma_store(s.o, right, [sixty_four, row0, head, batch])
+            k.tma_store_wait()
+        }
+        k.tcgen05_fence(true)
+    }
+    k.barrier()
+    k.when(first_warp) { mut k =>
+        k.tcgen05_fence(false)
+        let p = k.tmem_at(base, zero, 0)
+        k.tmem_free(p, 512)
+    }
+    k.finish()
+}
+// One FP32 per row for even or odd tiles.
+fn row_at(mut k: hg.gpu.Kernel, p: hg.gpu.Val, which: hg.gpu.Val, row: hg.gpu.Val) -> hg.gpu.Val {
+    let far = k.muli(which, 128)
+    let at = k.add(far, row)
+    k.offset(p, at, .F32)
+}
+// Load tile t of k or v once its stage is free.
+fn feed(mut k: hg.gpu.Kernel, map: hg.gpu.Val, pipe: hg.gpu.Pipe, to: hg.gpu.Val, t: hg.gpu.Val, head: hg.gpu.Val, batch: hg.gpu.Val) {
+    let st = pipe.stage(mut k, t)
+    st.acquire(mut k, 2 * TILE)
+    let at = k.muli(st.slot, 2 * TILE)
+    let left = k.offset(to, at, .I8)
+    let right = k.offset_by(left, TILE)
+    let zero = k.int(0)
+    let sixty_four = k.int(64)
+    let from = k.muli(t, 128)
+    k.tma_load(left, map, [zero, from, head, batch], st.full)
+    k.tma_load(right, map, [sixty_four, from, head, batch], st.full)
+}
+// A descriptor or tensor-memory address that is a constant away from another. The issuer's speed limits the whole
+// block, so it computes each address with one addition.
+fn step(mut k: hg.gpu.Kernel, d: hg.gpu.Val, bytes: u64) -> hg.gpu.Val {
+    let by = k.op(.I64, "arith.constant ${bytes / 16} : i64")
+    k.add(d, by)
+}
+const STAGES: u64 = 3
+// scores = q * k^T for tile t. The caller has waited until the scores of tile t - 2 are read.
+fn score(mut k: hg.gpu.Kernel, ty: hg.gpu.Ty, base: hg.gpu.Val, sq: hg.gpu.Val, sk: hg.gpu.Val, keys: hg.gpu.Pipe, bars: Turns, t: hg.gpu.Val) {
+    let st = keys.stage(mut k, t)
+    st.ready(mut k)
+    let at = k.muli(st.slot, 2 * TILE)
+    let pk = k.offset(sk, at, .I8)
+    let q0 = k.tcgen05_desc(sq, 16)
+    let k0 = k.tcgen05_desc(pk, 16)
+    let which = k.remi(t, 2)
+    let odd = k.muli(which, 128)
+    let there = k.add(base, odd)
+    let zero = k.int(0)
+    let to = k.tmem_at(there, zero, 0)
+    let (scored, _) = turn(mut k, bars.scored, t)
+    let one = k.elect()
+    k.when(one) { mut k =>
+        for i in 0..8u64 {
+            let far = i / 4 * TILE + i % 4 * 32
+            let da = step(mut k, q0, far)
+            let db = step(mut k, k0, far)
+            let index = k.int(i)
+            let more = k.lt(zero, index)
+            k.tcgen05_mma_kt(ty, to, da, db, 128, 128, more)
+        }
+        k.tcgen05_commit(scored)
+        k.tcgen05_commit(st.empty)
+    }
+}
+// o += p * v for the same tile.
+fn mix(mut k: hg.gpu.Kernel, ty: hg.gpu.Ty, base: hg.gpu.Val, sv: hg.gpu.Val, st: hg.gpu.Stage, t: hg.gpu.Val) {
+    let zero = k.int(0)
+    let at = k.muli(st.slot, 2 * TILE)
+    let pv = k.offset(sv, at, .I8)
+    let v0 = k.tcgen05_desc(pv, TILE)
+    let which = k.remi(t, 2)
+    let odd = k.muli(which, 64)
+    let there = k.add(base, odd)
+    let to = k.tmem_at(base, zero, O_AT)
+    let one = k.elect()
+    k.when(one) { mut k =>
+        for i in 0..8u64 {
+            let dv = step(mut k, v0, i * 16 * 128)
+            let pa = k.tmem_at(there, zero, P_AT + i * 8)
+            let later = k.addi(t, i)
+            let accumulate = k.lt(zero, later)
+            k.tcgen05_mma(ty, to, pa, dv, 128, HEAD, accumulate)
+        }
+        // Frees v, and tells the correction that o is whole again.
+        k.tcgen05_commit(st.empty)
+    }
+}

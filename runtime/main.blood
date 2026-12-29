@@ -1,10 +1,15 @@
 namespace hg_runtime
-enum Problem { Cuda { op: str, status: i32 }, Invalid, Wrong { n: u64, index: u64 } }
+enum Problem { Cuda { op: str, status: i32 }, Invalid, Allocation, Wrong { kernel: str, index: u64 } }
 
 fn check(status: i32, op: str) fails { Problem } {
     if status != 0 { fail .Cuda { op: op.clone(), status } }
 }
-fn cleanup(_status: i32) {}
+
+fn header(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    let lines = std.sys.Fs.read_text(path)?.lines()
+    if lines.is_empty() { fail .Invalid }
+    lines[0].clone()
+}
 
 fn geometry(line: str) -> (u64, u64) fails { Problem } {
     let fields = line.split(" ")
@@ -17,44 +22,52 @@ fn geometry(line: str) -> (u64, u64) fails { Problem } {
     (threads, threads * values)
 }
 
-fn execute(line: str) needs { Driver, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let (threads, tile) = geometry(line)?
+fn execute(args: [str]) needs { Driver, std.sys.Stdio, std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    let (threads, tile) = if args.is_empty() { geometry(header("vector_add.mlir")?)? } else { (0u64, 0u64) }
     let t0 = Driver.clock()
     check(Driver.init(0), "init")?
+    let t1 = Driver.clock()
     let ctx: u64 = 0
     check(Driver.retain(mut ctx, 0), "retain")?
-    defer cleanup(Driver.release(0))
+    defer check(Driver.release(0), "release")?
     check(Driver.current(ctx), "current")?
-    let m: u64 = 0
-    check(Driver.load(mut m, c"vector_add.cubin"), "load")?
-    defer cleanup(Driver.unload(m))
-    let f: u64 = 0
-    check(Driver.function(mut f, m, c"vector_add"), "function")?
+    let t2 = Driver.clock()
+    if !args.is_empty() { return kernels(args[1])? }
+    let m = load(c"vector_add.cubin")?
+    defer check(Driver.unload(m), "unload")?
+    let t3 = Driver.clock()
+    let f = lookup(m, c"vector_add")?
     std.sys.Stdio.write_out("setup ${Driver.clock()-t0}\n")?
+    std.sys.Stdio.write_out("phases ${t1-t0} ${t2-t1} ${t3-t2}\n")?
     run(f, threads, tile)?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host, Driver } {
-        let lines = std.sys.Fs.read_text("vector_add.mlir")?.lines()
-        if lines.is_empty() {
-            std.sys.Stdio.eprintln("Missing vector_add.mlir launch header")
+        let args = std.os.args()
+        if !args.is_empty() && (args.len() != 2 || args[0] != "kernels") {
+            std.sys.Stdio.eprintln("Usage: runtime [kernels FOLDER]")
             return 1
         }
         try {
-            execute(lines[0])?
+            execute(args)?
             0
         } catch {
             Problem.Cuda { op, status } => {
                 std.sys.Stdio.eprintln("CUDA $op failed with driver status $status")
                 1
             }
-            Problem.Wrong { n, index } => {
-                std.sys.Stdio.eprintln("Output or guard mismatch for n=$n at index $index")
+            Problem.Wrong { kernel, index } => {
+                std.sys.Stdio.eprintln("Output or guard mismatch for $kernel at index $index")
                 1
             }
             Problem.Invalid => {
-                std.sys.Stdio.eprintln("Invalid launch metadata or argument allocation failed")
+                std.sys.Stdio.eprintln("Invalid launch metadata")
+                1
+            }
+            Problem.Allocation => {
+                std.sys.Stdio.eprintln("Kernel argument allocation failed")
                 1
             }
             _ => ?

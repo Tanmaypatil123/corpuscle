@@ -1,0 +1,152 @@
+namespace hg_runtime
+
+@derive(Copy)
+struct Shape { block: u32, shared: u32, rows: u64, cols: u64 }
+
+fn shape(line: str, name: str) -> Shape fails { Problem } {
+    let fields = line.split(" ")
+    if fields.len() != 6 { fail .Invalid }
+    let block = std.num.parse_u64(fields[2].replace("block=", "")) ?? 0
+    let shared = std.num.parse_u64(fields[3].replace("smem=", "")) ?? std.u64.MAX
+    let tile = fields[4].replace("tile=", "").split("x")
+    if block == 0 || block > 1024 || shared > 49152 || tile.len() != 2 { fail .Invalid }
+    let rows = std.num.parse_u64(tile[0]) ?? 0
+    let cols = std.num.parse_u64(tile[1]) ?? 0
+    if rows == 0 || cols == 0 || line != "// kernel=$name block=$block smem=$shared tile=${rows}x$cols cluster=1" {
+        fail .Invalid
+    }
+    Shape { block: block.to_u32(), shared: shared.to_u32(), rows, cols }
+}
+
+fn Shape.job(s: Shape, f: u64, rows: u64, cols: u64, stream: u64, params: u64) -> Job {
+    let gx = ((cols - 1) / s.cols + 1).to_u32()
+    let gy = ((rows - 1) / s.rows + 1).to_u32()
+    Job { f, grid: (gx, gy, 1), block: s.block, shared: s.shared, stream, params }
+}
+
+fn kernels(folder: str) needs { Driver, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    let major: i32 = 0
+    let minor: i32 = 0
+    check(Driver.capability(mut major, mut minor, 0), "compute capability")?
+    let t = "$folder/transpose.sm_$major$minor"
+    let s = "$folder/softmax.sm_$major$minor"
+    let transpose = shape(header("$t.mlir")?, "transpose")?
+    let softmax = shape(header("$s.mlir")?, "softmax")?
+    provide { std.mem.Arena } {
+        let tm = load(std.ffi.CStr.from_str("$t.cubin")?)?
+        defer check(Driver.unload(tm), "unload transpose")?
+        let sm = load(std.ffi.CStr.from_str("$s.cubin")?)?
+        defer check(Driver.unload(sm), "unload softmax")?
+        let tf = lookup(tm, c"transpose")?
+        let sf = lookup(sm, c"softmax")?
+        let ts = stream()?
+        defer check(Driver.stream_destroy(ts), "destroy transpose stream")?
+        let ss = stream()?
+        defer check(Driver.stream_destroy(ss), "destroy softmax stream")?
+        for (m, n) in [(3u64, 31u64), (33, 65), (257, 100)] {
+            pair(transpose, tf, ts, softmax, sf, ss, m, n)?
+            std.sys.Stdio.write_out("pass transpose + softmax ${m}x$n (two streams)\n")?
+        }
+    }
+}
+
+const GUARD: u64 = 1024
+const SENTINEL: f32 = -12345.0
+
+fn pair(t: Shape, tf: u64, ts: u64, s: Shape, sf: u64, ss: u64, m: u64, n: u64)
+    needs { Driver } fails { Problem } {
+    let ldx = n + 3
+    let ldy = n + 5
+    let a = Vec.filled<f32>(m * n, 0.0)
+    let x = Vec.filled<f32>(m * ldx, std.f32.NAN)
+    for i in 0..m {
+        for j in 0..n {
+            a[i*n+j] = (i*n+j).to_f32()
+            x[i*ldx+j] = if i == m/2 || (i+j) % 7 == 0 { std.f32.NEG_INFINITY }
+                         else { ((i*13+j*17) % 101).to_f32() * 0.125 - 6.0 }
+        }
+    }
+    let b = Vec.filled<f32>(m*n + 2*GUARD, SENTINEL)
+    let y = Vec.filled<f32>(m*ldy + 2*GUARD, SENTINEL)
+    let b_bytes = b.len()*4
+    let y_bytes = y.len()*4
+    let pa = alloc(a.len())?
+    defer check(Driver.free(pa), "free a")?
+    let pb = alloc(b.len())?
+    defer check(Driver.free(pb), "free b")?
+    let px = alloc(x.len())?
+    defer check(Driver.free(px), "free x")?
+    let py = alloc(y.len())?
+    defer check(Driver.free(py), "free y")?
+    check(Driver.upload(pa, a, a.len()*4), "upload a")?
+    check(Driver.upload(pb, b, b_bytes), "upload b")?
+    check(Driver.upload(px, x, x.len()*4), "upload x")?
+    check(Driver.upload(py, y, y_bytes), "upload y")?
+    let tp = params([.Ptr(pa), .Ptr(pb + GUARD*4), .I32(m.to_i32()), .I32(n.to_i32())])?
+    defer Driver.drop_params(tp)
+    let sp = params([.Ptr(px), .Ptr(py + GUARD*4), .I32(m.to_i32()), .I32(n.to_i32()),
+                     .I32(ldx.to_i32()), .I32(ldy.to_i32())])?
+    defer Driver.drop_params(sp)
+    check(Driver.sync(), "finish uploads")?
+    t.job(tf, m, n, ts, tp).enqueue(1)?
+    s.job(sf, m, 1, ss, sp).enqueue(1)?
+    check(Driver.stream_sync(ts), "sync transpose")?
+    check(Driver.stream_sync(ss), "sync softmax")?
+    check(Driver.download(mut b, pb, b_bytes), "download b")?
+    check(Driver.download(mut y, py, y_bytes), "download y")?
+    guards(b, "transpose")?
+    guards(y, "softmax")?
+    for i in 0..m {
+        for j in 0..n {
+            if b[GUARD+j*m+i] != a[i*n+j] { fail .Wrong { kernel: "transpose", index: j*m+i } }
+        }
+    }
+    check_softmax(x, y, m, n, ldx, ldy)?
+}
+
+fn check_softmax(x: [f32], y: [f32], m: u64, n: u64, ldx: u64, ldy: u64) fails { Problem } {
+    for i in 0..m {
+        let peak: f64 = std.f64.NEG_INFINITY
+        for j in 0..n {
+            peak = std.f64.max(peak, x[i*ldx+j].to_f64())
+        }
+        if peak == std.f64.NEG_INFINITY { peak = 0.0 }
+        let sum: f64 = 0.0
+        for j in 0..n { sum += std.f64.exp(x[i*ldx+j].to_f64() - peak) }
+        for j in 0..n {
+            let got = y[GUARD+i*ldy+j].to_f64()
+            let want = if sum == 0.0 { 0.0 } else { std.f64.exp(x[i*ldx+j].to_f64() - peak) / sum }
+            if !(std.f64.abs(got - want) <= want * 0.00001) {
+                fail .Wrong { kernel: "softmax", index: i*ldy+j }
+            }
+        }
+        for j in n..ldy {
+            if y[GUARD+i*ldy+j] != SENTINEL { fail .Wrong { kernel: "softmax padding", index: i*ldy+j } }
+        }
+    }
+}
+
+fn guards(out: [f32], name: str) fails { Problem } {
+    for i in 0..GUARD {
+        let j = out.len()-1-i
+        if out[i] != SENTINEL { fail .Wrong { kernel: "$name guard", index: i } }
+        if out[j] != SENTINEL { fail .Wrong { kernel: "$name guard", index: j } }
+    }
+}
+
+test "invalid kernel metadata cannot launch" {
+    for line in ["// kernel=other block=256 smem=0 tile=8x1 cluster=1",
+                 "// kernel=softmax block=256 smem=0 tile=0x1 cluster=1",
+                 "// kernel=softmax block=256 smem=0 tile=8x1 cluster=2"] {
+        let result = try shape(line, "softmax")
+        assert result is .Err(.Invalid)
+    }
+}
+
+test "header drives grid and shared memory" {
+    let t = shape("// kernel=transpose block=256 smem=4096 tile=32x32 cluster=1", "transpose")?
+    let job = t.job(1, 33, 65, 2, 3)
+    assert job.grid == (3, 2, 1)
+    assert job.shared == 4096 && job.block == 256 && job.stream == 2
+}

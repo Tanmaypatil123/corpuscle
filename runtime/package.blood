@@ -5,6 +5,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "cuInit",
+            "cuDeviceComputeCapability",
             "cuDevicePrimaryCtxRetain",
             "cuDevicePrimaryCtxRelease_v2",
             "cuCtxSetCurrent",
@@ -18,6 +19,9 @@ Package {
             "cuMemsetD32_v2",
             "cuLaunchKernel",
             "cuCtxSynchronize",
+            "cuStreamCreate",
+            "cuStreamSynchronize",
+            "cuStreamDestroy_v2",
             "cuEventCreate",
             "cuEventDestroy_v2",
             "cuEventRecord",

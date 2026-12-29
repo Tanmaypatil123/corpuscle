@@ -18,13 +18,11 @@ image = modal.Image.debian_slim(python_version="3.12").pip_install("numpy==2.3.5
 
 @app.function(image=image, timeout=300, max_containers=1)
 def remote(folders, names):
+    import json
     import subprocess
     import sys
     from pathlib import Path
     import tempfile
-
-    sys.path.insert(0, "/root")
-    import gpu_test
 
     driver = subprocess.run(["nvidia-smi", "--query-gpu=driver_version,clocks.max.sm", "--format=csv,noheader"],
                             capture_output=True, text=True).stdout.strip()
@@ -33,7 +31,12 @@ def remote(folders, names):
         folder = Path(tempfile.mkdtemp())
         for name, data in files.items():
             (folder / name).write_bytes(data)
-        runs[label] = gpu_test.run(folder, names)
+        # A hung kernel can only be cleared by ending its process, and Modal restarts a container that dies.
+        code = subprocess.run([sys.executable, "/root/gpu_test.py", folder, *names]).returncode
+        found = list(folder.glob("gpu_sm*.json"))
+        if not found:
+            raise RuntimeError(f"{label}: the tests stopped with exit code {code}")
+        runs[label] = json.loads(found[0].read_text())
     return dict(driver=driver, runs=runs, cublas=cublas())
 
 

@@ -27,6 +27,8 @@ Hemoglobin is an experimental kernel DSL inspired by NVIDIA's [CuTe DSL](https:/
 
 BF16 8192³ products in TFLOP/s, except `gemm_fma`, which is FP32 2048³. The transpose is FP32 8192². cuBLAS is `torch.matmul` on the same GPU in the same container. [Methods and more measurements](docs/benchmarks.md) · [Raw data](benchmarks/kernels.json)
 
+`fa4_bf16` is a FlashAttention-4 forward pass for Blackwell. On a B200 with 32,768 tokens and 8 heads it reaches 1,195 TFLOP/s, against 1,384 for the authors' own kernel and 400 for PyTorch 2.16. With a causal mask that is 1,156, 1,425 and 345. [Details](docs/benchmarks.md#flashattention-4-on-the-b200)
+
 ## What a kernel looks like
 
 The core of a tiled transpose, from [tensor.blood](kernel/tensor.blood). Each block reads one 32 × 32 tile into shared memory and writes it back out with rows and columns swapped. The views work out every address.
@@ -54,7 +56,26 @@ flowchart LR
 
 ## Quick start
 
-You need Blood 0.0.26, MLIR and LLVM 23.1.8 with NVPTX, CUDA 13.1 with `ptxas`, and Python with NumPy. Put the tools on PATH. On the development Windows machine, this does it.
+What to install depends on what you want to do.
+
+| Goal | You need |
+| --- | --- |
+| Run kernels someone else built | An NVIDIA driver, Python and NumPy |
+| Build or change kernels | Also Blood 0.0.26, MLIR and LLVM 23.1.8 with NVPTX, and `ptxas` from CUDA 13.1 |
+| Build the native Blood launcher | Also `cuda.lib` from the CUDA toolkit and Visual Studio C++ Build Tools |
+| Test on cloud GPUs | Also the `modal` package and an account |
+
+### Run prebuilt kernels
+
+`python build_kernels.py --package` writes `build/kernels.zip`, about 0.4 MB, with the compiled kernels for every GPU generation and the test program. Unpack it on any machine with a supported GPU and run this in the folder.
+
+```powershell
+python gpu_test.py kernels
+```
+
+### Build them yourself
+
+Put the tools on PATH. On the development Windows machine, this does it.
 
 ```powershell
 . "$HOME\Documents\Codex\hg23\Activate.ps1"
@@ -113,6 +134,7 @@ python tune.py gemm_mma_f16 sm_80 --gpu A100
 | `transpose` | sm_75 and later | Shared-memory tile |
 | `gemm_fma` | sm_75 and later | FP32 multiply-add, shared-memory tiles |
 | `gemm_mma_f16`, `gemm_mma_bf16` | sm_80 and later | `mma.sync`, `ldmatrix`, `cp.async` staging, XOR swizzles |
+| `gemm_mma_i8` | sm_80 and later | INT8 inputs and exact INT32 results, through `mma.sync` and `prmt` |
 | `gemm_wgmma_f16`, `gemm_wgmma_bf16` | sm_90a | Warpgroup MMA, TMA copies, mbarrier ring |
 | `gemm_tcgen05_f16`, `gemm_tcgen05_bf16` | sm_100a | tcgen05 MMA, tensor memory, TMA copies, mbarrier ring |
 | `gemm_tcgen05_pair_f16`, `gemm_tcgen05_pair_bf16` | sm_100a | The same with two-block clusters, where one block issues MMAs for both |
@@ -121,6 +143,7 @@ python tune.py gemm_mma_f16 sm_80 --gpu A100
 | `transpose16` | sm_90 and later | `ldmatrix` and `stmatrix` |
 | `chain_wgmma_f16`, `chain_wgmma_bf16` | sm_90a | (q·kᵀ)·v, with the inner product fed from registers. TMA loads and stores, one feeding warpgroup |
 | `chain_tcgen05_f16`, `chain_tcgen05_bf16` | sm_100a | The same through tensor memory, with separate warps to feed, multiply and round |
+| `fa4_f16`, `fa4_bf16` | sm_100a | FlashAttention-4: scores, softmax and output overlap, with optional causal masking |
 
 The chain kernels are attention without the softmax. They exist to test those pieces with exact integer inputs, and have not been tuned or timed.
 
@@ -142,16 +165,19 @@ The chain kernels are attention without the softmax. They exist to test those pi
 | [kernel/gpu.blood](kernel/gpu.blood) | Typed kernel builder |
 | [kernel/layout.blood](kernel/layout.blood), [tensor.blood](kernel/tensor.blood), [ops.blood](kernel/ops.blood) | Layouts, tensor views and hardware operations |
 | [kernel/kernels.blood](kernel/kernels.blood), [parts.blood](kernel/parts.blood) | Transpose and GEMMs, then softmax and the attention building blocks |
-| [runtime/](runtime/main.blood) | Native Blood launcher for the vector-add kernel |
-| [build_kernels.py](build_kernels.py), [gpu_test.py](gpu_test.py), [modal_test.py](modal_test.py), [tune.py](tune.py) | Build, test and tune |
+| [kernel/int8.blood](kernel/int8.blood), [attention.blood](kernel/attention.blood) | INT8 operands and results, and FlashAttention-4 |
+| [runtime/](runtime/main.blood) | Native Blood launcher with streams and general argument lists |
+| [build_kernels.py](build_kernels.py), [gpu_test.py](gpu_test.py), [modal_test.py](modal_test.py), [tune.py](tune.py), [fa4_compare.py](fa4_compare.py) | Build, test, tune, and compare with the FA4 authors' kernel |
 | [docs/](docs/benchmarks.md) | [Benchmarks](docs/benchmarks.md) and [design notes](docs/design.md) |
 
 ## Limits
 
 - This is not all of CuTe. Layouts are static and unsigned, without negative strides, and overlapping or non-injective inputs that CuTe accepts are sometimes rejected.
-- There are no multi-GPU kernels or clusters larger than two blocks, FP8 or INT8 types, sparse MMA or convolutions.
+- There are no multi-GPU kernels or clusters larger than two blocks, FP8 types, sparse MMA or convolutions.
 - `transpose_views` matches the handwritten transpose on the RTX 3060, T4, L4 and A100, and is about 7% slower on H100 and 9% on B200. The GEMMs still compute their own addresses.
 - GEMM needs row-major matrices with 16-byte aligned `a` and `b` and pitches that are multiples of 8. It computes c = a·b, without alpha, beta or transposes.
+- INT8 GEMM needs row pitches that are multiples of 16.
+- `fa4` only computes the forward pass, with head dimension 128 and scale 1/√128. Dropout, other masks, grouped heads and gradients are missing, and q·k must stay within 2²⁵. In our measurements it is 4% to 19% slower than the authors' kernel from 8,192 tokens up.
 - Results whose rows are not 16-byte aligned are stored more slowly.
 
 ## Roadmap
@@ -161,7 +187,9 @@ The chain kernels are attention without the softmax. They exist to test those pi
 - [x] Attention building blocks: softmax math, warp reductions, TMA stores, and MMA inputs from registers and tensor memory
 - [x] Autotuning
 - [x] Native Blood launcher for vector addition
-- [ ] Write a FlashAttention-4 kernel.
-- [ ] Extend the runtime to arbitrary kernel signatures and explicit streams. Benchmark full process startup separately from CUDA initialization.
-- [ ] Run the same vector-add suite on multiple Modal GPU types and record per-device results.
-- [ ] Add more data types.
+- [x] FlashAttention-4 forward pass
+- [x] Runtime with general argument lists and streams, and a startup benchmark
+- [x] Vector addition on five Modal GPUs
+- [x] INT8 matrix multiplication
+- [ ] Bring the FlashAttention-4 kernel level with the authors' on long sequences.
+- [ ] Add FP8 matrix multiplication for Hopper and Blackwell.

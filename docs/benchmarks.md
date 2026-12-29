@@ -42,6 +42,34 @@ Time saved by wide stores on 8192 × 8192 FP16 results, with old and new kernels
 | H100 `gemm_wgmma` | 76% | 55% | 27% | 9% |
 | B200 `gemm_mma` | 60% | 31% | 11% | 3% |
 
+## INT8 matrix multiplication
+
+`gemm_mma_i8` multiplies signed 8-bit matrices into exact 32-bit integers. Figures are in 10¹² operations per second for an 8192³ product with random full-range inputs.
+
+| RTX 3060 | L4 | A100 | H100 | B200 |
+| ---: | ---: | ---: | ---: | ---: |
+| 84 | 101 | 460 | 756 | 851 |
+
+All 14 cases match NumPy bit for bit on each GPU, including -128 inputs, k = 0, and a partial sum that overflows and comes back. Only the RTX 3060 plan was tuned, over 63 variants. The others use the plan of the 16-bit GEMM. There is no comparison with a vendor library.
+
+## FlashAttention-4 on the B200
+
+TFLOP/s for the BF16 forward pass with head dimension 128, counting 4·heads·length²·128 operations and half that with a causal mask. The authors' kernel is `flash-attn-4` 4.0.0b45. PyTorch is 2.16 with its flash backend. All three alternate in one process on one GPU, and each number is the median of 24 batches of 4 launches. [Raw results](../benchmarks/fa4-b200.json).
+
+| Heads × length | Mask | Hemoglobin | Authors' FA4 | PyTorch | Share of authors' |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 2,048 | none | 975 | 792 | 318 | 123% |
+| 32 × 2,048 | causal | 666 | 410 | 212 | 163% |
+| 16 × 8,192 | none | 1,296 | 1,345 | 343 | 96% |
+| 16 × 8,192 | causal | 1,125 | 1,277 | 280 | 88% |
+| 8 × 32,768 | none | 1,195 | 1,384 | 400 | 86% |
+| 8 × 32,768 | causal | 1,156 | 1,425 | 345 | 81% |
+
+- Run it with `python fa4_compare.py`. On these inputs the two FA4 kernels' outputs differed by at most 0.0039.
+- Compare the long sequences. At 32 × 2,048 a launch takes about 70 µs and the authors' kernel measured 775 to 1,140 TFLOP/s in different runs. Their timing includes the Python call that launches it.
+- Both element types pass 20 cases against a float64 reference: partial tiles, no keys, different query and key lengths, rows whose maximum keeps rising or falling, and causal masks.
+- What helped most: issuing multiplies from one elected lane of a warp, which removed a compiler-generated loop around each multiply, and starting the scores for tile t + 2 as soon as tile t's were copied out of tensor memory.
+
 ## CuTe DSL comparison on the RTX 3060
 
 The [CuTe implementation](../cute_vector.py) matches the Blood FP32 kernel's layout, unrolling and tail checks. [The paired harness](../compare_cute.py) loads both cubins via the same CUDA Driver API. This compares the generated GPU programs. It excludes Python imports, compilation, transfers and application startup.
@@ -78,9 +106,25 @@ Windows, RTX 3060, driver 610.88. Each entry is the median of 11 CUDA-event batc
 
 Both runs matched NumPy exactly for all nine input sizes and left the output guard tile intact. The zero-length case skips launch. The Blood generator build used the local compiler cache and took 238–275 ms. Emitting MLIR through assembling the sm_86 cubin took another 115–129 ms including process startup. Other GPU targets passed offline compilation only.
 
+### Vector addition on Modal
+
+`python bench.py --modal T4 L4 A100 H100 B200` builds the six targets locally and starts one billed, ephemeral Modal worker per distinct GPU request. Set `MODAL_PROFILE` to select the workspace. Each worker selects the cubin matching device 0 and runs the same checks, warm-ups and timed batches as `python bench.py`. All five GPUs below passed every check at all nine sizes.
+
+Median microseconds per launch, by number of elements. The smaller vectors fit in the L2 cache of the larger GPUs. [Raw results](../benchmarks/vector-add-modal.json).
+
+| GPU | 1,048,576 | 4,194,304 | 16,777,216 |
+| --- | ---: | ---: | ---: |
+| Tesla T4 | 54.3 | 204.4 | 803.8 |
+| L4 | 6.4 | 51.5 | 861.9 |
+| A100-SXM4-40GB | 7.4 | 41.6 | 150.5 |
+| H100 80GB HBM3 | 4.2 | 21.1 | 73.7 |
+| B200 | 3.3 | 6.7 | 45.2 |
+
+`build/modal_results.json` maps each request to the local report format, including the detected device, target, driver, nine tested sizes and three sets of eleven batch times. Build times are from the local machine. Failed requests have an `error` entry and cause a nonzero exit. The local `build/results.json` stays separate.
+
 ## Native Blood vs Python launch overhead
 
-[Blood FFI bindings](../runtime/driver.blood) call the CUDA driver directly. [The Blood launch loop](../runtime/launch.blood) manages buffers, events, validation and synchronization. A [small C helper](../runtime/abi.c) provides a monotonic clock and stable storage for the four kernel arguments. The native executable runs without Python once built.
+[Blood FFI bindings](../runtime/driver.blood) call the CUDA driver directly. [The Blood launch loop](../runtime/launch.blood) packs device pointers, i32 and f32 arguments and sets the grid, block size, dynamic shared memory and stream. A [small C helper](../runtime/abi.c) provides a monotonic clock and stable argument storage. The native executable runs without Python once built.
 
 On Windows x64, install Visual Studio C++ Build Tools with the Windows SDK and set `CUDA_PATH` to a toolkit containing `lib\x64\cuda.lib`. Activate the Blood and LLVM tools as above. Run from the repository root.
 
@@ -95,6 +139,28 @@ Push-Location build
 .\runtime.exe
 Pop-Location
 ```
+
+From the repository root, `.\build\runtime.exe kernels build\kernels` loads the transpose and softmax cubins and launch headers for device 0. It queues one kernel on each of two nonblocking streams before waiting for either, then checks edge tiles, masked rows, row padding and output guards. Hardware overlap depends on the GPU scheduler.
+
+### Startup measurements
+
+Each round starts a fresh process for each launcher, reversing the order on alternate rounds. `build/launch.json` stores individual runs and medians in milliseconds. The parent has already queried the device and completed both builds before the measurements.
+
+- `first_result_ms` runs from just before process creation until the parent receives `pass 1`. It includes executable loading, imports, CUDA setup, allocation, input preparation and upload, the zero-length guard check and the first nonempty launch, readback and validation.
+- `cuInit_ms` measures initialization inside the worker. `context_ms` covers retaining the primary context and making it current. `module_load_ms` covers loading the cubin.
+- `driver_setup_ms` spans those three steps through function lookup. All four worker intervals fall within `first_result_ms`.
+
+Medians of ten rounds on the RTX 3060, in milliseconds. [Raw results](../benchmarks/rtx3060-startup.json).
+
+| Interval | Blood | Python |
+| --- | ---: | ---: |
+| `first_result_ms` | 184.6 | 432.1 |
+| `driver_setup_ms` | 91.0 | 83.9 |
+| `cuInit_ms` | 13.4 | 10.5 |
+| `context_ms` | 76.3 | 73.0 |
+| `module_load_ms` | 0.23 | 0.24 |
+
+Blood's lead comes from the work around the driver, such as starting the interpreter and importing NumPy. Setting up CUDA takes about as long either way.
 
 ### RTX 3060 results
 

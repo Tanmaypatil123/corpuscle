@@ -28,7 +28,7 @@ def reject(name, target, plan):
         return "only MMA uses gap"
     if mma and gap * (8 + 1024 // h) > 96:
         return "gap * copies exceeds 96"
-    # 64 half elements per row/column. Each barrier allocation rounds up to 128 bytes.
+    # 128 bytes per row/column. Each barrier allocation rounds up to 128 bytes.
     width = 128 if mma or "_pair_" in name else 256
     barriers = int(not mma) + 2 * int("tcgen05" in name)
     smem = s * (h + width) * 128 + barriers * 128
@@ -79,8 +79,14 @@ def benchmark(folders, name, target, n, current, gpu):
     if target.rstrip("a") != f"sm_{cu.sm}":
         raise RuntimeError(f"{target} does not match {cu.name} (sm_{cu.sm})")
     kind = name.split("_")[-1]
-    pitch = (n + 7) // 8 * 8
-    buffers = [cu.upload(np.zeros((n, pitch), np.uint16)) for _ in range(3)]
+    word = 16 if kind == "i8" else 8
+    pitch = g.up(n, word) * word
+    if kind == "i8":
+        rng = np.random.default_rng(11)
+        buffers = [cu.upload(rng.integers(-128, 128, (n, pitch), dtype=np.int8)) for _ in range(2)]
+        buffers.append(cu.upload(np.zeros((n, pitch), np.int32)))
+    else:
+        buffers = [cu.upload(np.zeros((n, pitch), np.uint16)) for _ in range(3)]
     jobs = {}
     with tempfile.TemporaryDirectory() as tmp:
         for i, (plan, files) in enumerate(folders.items()):
@@ -115,7 +121,8 @@ def benchmark(folders, name, target, n, current, gpu):
         job.close()
     cu.free(*buffers)
     winner = ranked[0]
-    check = g.test_gemm(cu, jobs[winner].kernel, kind, 512)
+    kernel = jobs[winner].kernel
+    check = g.test_i8(cu, kernel, 512) if kind == "i8" else g.test_gemm(cu, kernel, kind, 512)
     return samples, winner, check
 
 
@@ -136,7 +143,7 @@ def main():
     if opts.size <= 0:
         p.error("size must be positive")
     pair = "_pair_" in name
-    current = build.PAIR_PLAN if pair else build.PLANS[target]
+    current = build.plan_for(name, target)
     grid = product(opts.heights or ([128] if "wgmma" in name else [128, 256]),
                    opts.stages or [2, 3, 4], opts.strips or [0, 4, 8],
                    opts.gaps or ([0, 2, 4, 6] if name.startswith("gemm_mma_") else [0]))

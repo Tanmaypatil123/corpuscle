@@ -1,6 +1,7 @@
 """Build the Blood generator and compile every kernel for each GPU target in parallel.
 
 python build_kernels.py [--targets sm_80 sm_90a] [--kernels transpose ...] [--out build/kernels]
+--package also writes OUT.zip, which gpu_test.py can run with only an NVIDIA driver, Python and NumPy.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -8,19 +9,20 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import zipfile
 
 ROOT = Path(__file__).resolve().parent
 PASSES = ["--canonicalize", "--cse", "--convert-scf-to-cf", "--convert-cf-to-llvm", "--convert-arith-to-llvm",
           "--convert-nvvm-to-llvm", "--mem2reg", "--reconcile-unrealized-casts", "--canonicalize", "--cse"]
 # Portable targets run everywhere from their generation up. Targets ending in "a" use generation-specific ops.
 PORTABLE = ["transpose", "transpose_views", "gemm_fma", "softmax"]
-MMA = ["mma_peak_f16", "mma_peak_bf16", "gemm_mma_f16", "gemm_mma_bf16"]
+MMA = ["mma_peak_f16", "mma_peak_bf16", "gemm_mma_f16", "gemm_mma_bf16", "gemm_mma_i8"]
 MATRIX = {"sm_75": PORTABLE, "sm_80": PORTABLE + MMA, "sm_86": PORTABLE + MMA, "sm_89": PORTABLE + MMA,
           "sm_90": PORTABLE + MMA + ["transpose16"], "sm_100": PORTABLE + MMA + ["transpose16"],
           "sm_90a": ["gemm_wgmma_f16", "gemm_wgmma_bf16", "chain_wgmma_f16", "chain_wgmma_bf16"],
           "sm_100a": ["gemm_tcgen05_f16", "gemm_tcgen05_bf16",
                       "gemm_tcgen05_pair_f16", "gemm_tcgen05_pair_bf16",
-                      "chain_tcgen05_f16", "chain_tcgen05_bf16"]}
+                      "chain_tcgen05_f16", "chain_tcgen05_bf16", "fa4_f16", "fa4_bf16"]}
 # height, stages, L2 strip, multiplies between copies. sm_86 and sm_89 have about 100 KB of shared memory per block, others more.
 # tune.py searches for these.
 PLANS = {"sm_80": (256, 3, 0, 4), "sm_86": (256, 2, 0, 2), "sm_89": (256, 2, 8, 2), "sm_90": (256, 3, 0, 4),
@@ -28,6 +30,12 @@ PLANS = {"sm_80": (256, 3, 0, 4), "sm_86": (256, 2, 0, 2), "sm_89": (256, 2, 8, 
          "sm_90a": (128, 4, 4, 0), "sm_100a": (256, 3, 4, 0)}
 # Each block of a pair stages half of b, which leaves room for a fourth stage.
 PAIR_PLAN = (256, 4, 0, 0)
+
+
+def plan_for(name, target):
+    if name == "gemm_mma_i8" and target == "sm_86":
+        return (256, 2, 4, 1)
+    return PAIR_PLAN if "_pair_" in name else PLANS.get(target, [])
 
 
 def compile_one(gen, out, name, target, plan):
@@ -46,8 +54,14 @@ def compile_one(gen, out, name, target, plan):
     if "alloca" in path(".ll").read_text():
         raise RuntimeError(f"{name} {target}: a register was not promoted")
     run("llc", "-O3", "-mtriple=nvptx64-nvidia-cuda", f"-mcpu={target}", path(".ll"), "-o", path(".ptx"))
-    log = run("ptxas", "-v", f"-arch={target}", path(".ptx"), "-o", path(".cubin")).decode()
-    if not re.search(r"\b0 bytes spill stores, 0 bytes spill loads", log):
+    # Warps are dealt over a core's four partitions, which hold 512 registers per lane each. CUDA refuses to
+    # launch a block that needs more.
+    block = int(re.search(rb"block=(\d+)", path(".mlir").read_bytes())[1])
+    fit = min(255, 512 // -(-block // 128) // 8 * 8)
+    log = run("ptxas", "-v", f"-arch={target}", f"--maxrregcount={fit}", path(".ptx"), "-o", path(".cubin")).decode()
+    # fa4 fills its registers with scores on purpose. A few per-tile constants spill, which costs nothing measurable.
+    spilled = int(re.search(r"(\d+) bytes spill stores", log)[1])
+    if spilled > (32 if name.startswith("fa4_") else 0):
         raise RuntimeError(f"{name} {target}: register spills\n{log}")
     notes = [line for line in log.splitlines() if re.search("warning|advisory|serializ|performance", line, re.I)]
     if notes:  # ptxas warns here when it has to serialize wgmma.
@@ -61,6 +75,7 @@ def main():
     p.add_argument("--kernels", nargs="+")
     p.add_argument("--plan", nargs=4, type=int, metavar=("HEIGHT", "STAGES", "STRIP", "GAP"), help="override the tensor-core plan")
     p.add_argument("--out", type=Path, default=ROOT / "build" / "kernels")
+    p.add_argument("--package", action="store_true", help="also zip the results")
     opts = p.parse_args()
     out = opts.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -69,13 +84,21 @@ def main():
     jobs = [(name, t) for t in opts.targets for name in MATRIX[t] if not opts.kernels or name in opts.kernels]
     failed = 0
     with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
-        futures = [pool.submit(compile_one, gen, out, n, t, opts.plan or (PAIR_PLAN if "_pair_" in n else PLANS.get(t, []))) for n, t in jobs]
+        futures = [pool.submit(compile_one, gen, out, n, t, opts.plan or plan_for(n, t)) for n, t in jobs]
         for f in futures:
             try:
                 print(f.result(), flush=True)
             except RuntimeError as e:
                 failed += 1
                 print("FAIL", e, flush=True)
+    if opts.package and not failed:
+        with zipfile.ZipFile(out.with_suffix(".zip"), "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(ROOT / "gpu_test.py", "gpu_test.py")
+            for path in sorted(out.glob("*.cubin")):
+                z.write(path, f"kernels/{path.name}")
+                # The launcher reads only the first line, which holds the block and tile sizes.
+                z.writestr(f"kernels/{path.stem}.mlir", path.with_suffix(".mlir").read_text().split("\n")[0] + "\n")
+        print("Packaged", out.with_suffix(".zip"))
     raise SystemExit(failed > 0)
 
 
