@@ -1,0 +1,493 @@
+namespace hg.layout
+
+priv fn nested(a: u64, b: u64, c: u64) -> IntTuple {
+    tup([int(a), ints([b, c])])
+}
+
+test "hierarchy and mixed radix indexing" {
+    let s = nested(4, 2, 8)
+    assert s.rank() == 2
+    assert s.depth() == 2
+    assert s.product()? == 64
+    assert s.mode(1)?.equal(ints([2, 8]))
+    assert !s.equal(ints([4, 2, 8]))
+    let l = col_major(s)?
+    assert l.text() == "(4,(2,8)):(1,(4,8))"
+    assert l.mode(1)?.text() == "(2,8):(4,8)"
+    let r = row_major(s)?
+    for i in 0..130 {
+        let c = idx2crd(i, s)?
+        assert c.equal(nested(i % 4, i / 4 % 2, i / 8))
+        assert l.at(i)? == i
+        assert r.at(i)? == i % 4 * 16 + i / 4 % 2 * 8 + i / 8
+        assert r.at_coord(c)? == r.at(i)?
+        assert r.at_coord(ints([i % 4, i / 4]))? == r.at(i)?
+    }
+}
+
+priv fn line(n: u64, d: u64) -> Layout fails { LayoutError } { make(int(n), int(d))? }
+
+priv fn matrix(m: u64, n: u64, x: u64, y: u64) -> Layout fails { LayoutError } {
+    make(ints([m, n]), ints([x, y]))?
+}
+
+priv fn same_offsets(a: Layout, b: Layout) needs { std.r#test.Asserts } fails { LayoutError } {
+    assert a.size()? == b.size()?
+    for i in 0..a.size()? { assert a.at(i)? == b.at(i)? }
+}
+
+test "nested shapes and arbitrary strides preserve the linear map" {
+    for a in 1..=3 {
+        for b in 1..=3 {
+            for c in 1..=3 {
+                let s = nested(a, b, c)
+                let col = col_major(s)?
+                let row = row_major(s)?
+                let flat = s.flatten()
+                assert flat.len() == 3 && flat[0] == a && flat[1] == b && flat[2] == c
+                for i in 0..a*b*c {
+                    assert col.at(i)? == i
+                    assert row.at(i)? == i % a * b*c + i/a % b * c + i/(a*b)
+                }
+                for x in 0..=2 {
+                    for y in 0..=3 {
+                        for z in 0..=5 {
+                            let l = make(s, nested(x, y, z))?
+                            let f = flatten(l)?
+                            let k = coalesce(l)?
+                            assert f.rank() == 3
+                            assert k.shape.depth() <= 1
+                            assert coalesce(k)?.text() == k.text()
+                            assert l.size()? == a*b*c
+                            assert f.size()? == l.size()?
+                            assert k.size()? == l.size()?
+                            let high = 0u64
+                            for i in 0..a*b*c {
+                                let expected = i % a * x + i/a % b * y + i/(a*b) * z
+                                high = std.num.max(high, expected)
+                                assert l.at(i)? == expected
+                                assert f.at(i)? == expected
+                                assert k.at(i)? == expected
+                                let coord = idx2crd(i, s)?
+                                assert crd2idx(coord, s, l.stride)? == expected
+                            }
+                            assert l.cosize()? == high + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn verify_composition(a: Layout, b: Layout, r: Layout) needs { std.r#test.Asserts } fails { LayoutError } {
+    assert r.size()? == b.size()?
+    for i in 0..b.size()? { assert r.at(i)? == a.at(b.at(i)?)? }
+}
+
+test "CuTe composition and coalescing examples" {
+    let a = matrix(6, 2, 8, 2)?
+    let b = matrix(4, 3, 3, 1)?
+    let r = compose(a, b)?
+    assert r.text() == "((2,2),3):((24,2),8)"
+    verify_composition(a, b, r)?
+    let c = make(ints([2, 1, 6]), ints([1, 7, 2]))?
+    assert coalesce(c)?.text() == "12:1"
+    same_offsets(c, coalesce(c)?)?
+    let broadcast = matrix(4, 2, 0, 0)?
+    assert coalesce(broadcast)?.text() == "8:0"
+    verify_composition(a, broadcast, compose(a, broadcast)?)?
+    let ext = matrix(3, 1, 2, 17)?
+    let beyond = line(12, 1)?
+    verify_composition(ext, beyond, compose(ext, beyond)?)?
+}
+
+test "composition sweep checks every admitted offset and required splits" {
+    let successes = 0u64
+    let failures = 0u64
+    for m in 2..=6 {
+        for x in 0..=2 {
+            let a = make(nested(m, 2, 3), nested(x, 7, 2))?
+            for n in 1..=12 {
+                for d in 0..=12 {
+                    let b = line(n, d)?
+                    let trial = try compose(a, b)
+                    if trial is .Ok(r) {
+                        successes = successes + 1
+                        verify_composition(a, b, r)?
+                    } else {
+                        failures = failures + 1
+                        assert n > 1 && d != 0
+                        assert d != 2*m
+                        assert !(d == 1 && n <= m)
+                    }
+                }
+            }
+            for d in 0..=6 {
+                for e in 0..=6 {
+                    let b = make(nested(2, 2, 2), nested(d, e, 2*m))?
+                    let trial = try compose(a, b)
+                    if trial is .Ok(r) {
+                        verify_composition(a, b, r)?
+                        assert r.rank() == 2
+                    }
+                }
+            }
+        }
+    }
+    assert successes > 500 && failures > 500
+}
+
+test "composition refuses nondivisibility and cross-mode carries" {
+    let a = matrix(4, 3, 2, 11)?
+    let bad_step = try compose(a, line(2, 3)?)
+    assert bad_step is .Err(.StrideDivisibility)
+    let bad_shape = try compose(a, line(6, 1)?)
+    assert bad_shape is .Err(.ShapeDivisibility)
+    let carry = try compose(a, matrix(3, 2, 1, 2)?)
+    assert carry is .Err(.Carry)
+    let b = matrix(3, 2, 1, 4)?
+    verify_composition(a, b, compose(a, b)?)?
+}
+
+priv fn verify_gaps(l: Layout, bound: u64) needs { std.r#test.Asserts } fails { LayoutError } {
+    let gaps = complement(l, bound)?
+    let sums = Set.new<u64>()
+    let image = Set.new<u64>()
+    for i in 0..l.size()? { let _ = image.insert(l.at(i)?) }
+    for j in 0..gaps.size()? {
+        let y = gaps.at(j)?
+        if j > 0 {
+            assert gaps.at(j - 1)? < y
+            assert !image.contains(y)
+        }
+        for x in image.items_view() { assert sums.insert(x + y) }
+    }
+    for i in 0..bound { assert sums.contains(i) }
+    let r = right_inverse(l)?
+    for j in 0..r.size()? {
+        assert r.at(j)? < l.size()?
+        assert l.at(r.at(j)?)? == j
+    }
+    assert !image.contains(r.size()?)
+    if image.len() == l.size()? {
+        let inverse = left_inverse(l)?
+        for i in 0..l.size()? { assert inverse.at(l.at(i)?)? == i }
+    } else {
+        assert (try left_inverse(l)).is_err()
+    }
+}
+
+test "complement and inverses on permuted, gapped and broadcast layouts" {
+    for m in 1..=4 {
+        for n in 1..=3 {
+            for x in 1..=3 {
+                for gap in 1..=3 {
+                    let y = x*m*gap
+                    let end = y*n
+                    let bound = end*2 + 1
+                    verify_gaps(matrix(m, n, x, y)?, bound)?
+                    verify_gaps(matrix(n, m, y, x)?, bound)?
+                    let l = make(nested(n, 2, m), nested(y, 0, x))?
+                    verify_gaps(l, bound)?
+                    let p = make(nested(n, 2, m), nested(y, end, x))?
+                    verify_gaps(p, bound)?
+                }
+            }
+        }
+    }
+    verify_gaps(line(5, 0)?, 17)?
+    let l = matrix(2, 2, 1, 6)?
+    assert complement(l, 24)?.text() == "(3,2):(2,12)"
+    verify_gaps(l, 24)?
+    assert (try complement(matrix(3, 2, 1, 2)?, 12)).is_err()
+    assert (try complement(matrix(2, 3, 1, 3)?, 12)).is_err()
+    assert (try left_inverse(matrix(2, 3, 1, 1)?)).is_err()
+}
+
+priv fn verify_divide(l: Layout, t: Layout) needs { std.r#test.Asserts } fails { LayoutError } {
+    let rest = complement(t, l.size()?)?
+    let divided = logical_divide(l, t)?
+    assert divided.rank() == 2
+    assert divided.size()? == t.size()? * rest.size()?
+    for j in 0..rest.size()? {
+        for i in 0..t.size()? {
+            let expected = l.at(t.at(i)? + rest.at(j)?)?
+            assert divided.at(i + t.size()? * j)? == expected
+            assert divided.at_coord(ints([i, j]))? == expected
+        }
+    }
+    same_offsets(divided, zipped_divide(l, t)?)?
+    same_offsets(divided, tiled_divide(l, t)?)?
+    same_offsets(divided, flat_divide(l, t)?)?
+}
+
+test "linear divide includes strides, broadcasts, and rounded-up tails" {
+    for n in 1..=9 {
+        for k in 1..=4 {
+            let l = line(n, 3)?
+            for d in 0..=3 { verify_divide(l, line(k, d)?)? }
+            verify_divide(l, matrix(2, k, 1, 6)?)?
+        }
+    }
+    let l = matrix(4, 6, 1, 8)?
+    let t = matrix(2, 3, 1, 4)?
+    verify_divide(l, t)?
+    assert logical_divide(l, t)?.text() == "((2,3),(2,2)):((1,8),(2,24))"
+    assert tiled_divide(l, t)?.text() == "((2,3),2,2):((1,8),2,24)"
+    assert flat_divide(l, t)?.text() == "(2,3,2,2):(1,8,2,24)"
+    assert (try logical_divide(l, line(3, 1)?)).is_err()
+}
+
+test "per-mode composition and division preserve untouched tail" {
+    let l = row_major(ints([6, 8, 2]))?
+    let ts = Vec.new<Layout>()
+    ts.push(line(3, 2)?)
+    ts.push(line(4, 1)?)
+    let c = compose_by_mode(l, ts)?
+    let d = divide_by_mode(l, ts)?
+    let z = zipped_divide(l, ts)?
+    let t = tiled_divide(l, ts.view_of())?
+    let f = flat_divide(l, ts)?
+    assert c.size()? == 24
+    assert d.size()? == 96 && z.size()? == 96
+    assert z.text() == "((3,4),(2,2,2)):((32,2),(16,8,1))"
+    assert t.rank() == 4 && f.rank() == 5
+    same_offsets(z, t)?
+    same_offsets(z, f)?
+    for k in 0..2 {
+        for j in 0..8 {
+            for i in 0..6 {
+                let expected = i*16 + j*2 + k
+                if i % 2 == 0 && j < 4 {
+                    assert c.at(i/2 + 3*(j + 4*k))? == expected
+                }
+                let interleaved = i/2 + 3*(i%2 + 2*(j + 8*k))
+                let zipped = i/2 + 3*(j%4 + 4*(i%2 + 2*(j/4 + 2*k)))
+                assert d.at(interleaved)? == expected
+                assert z.at(zipped)? == expected
+            }
+        }
+    }
+    assert (try divide_by_mode(line(6, 1)?, ts)).is_err()
+    assert (try compose_by_mode(line(6, 1)?, ts)).is_err()
+}
+
+priv fn verify_product(a: Layout, b: Layout) needs { std.r#test.Asserts } fails { LayoutError } {
+    let rest = complement(a, a.size()? * b.cosize()?)?
+    let p = logical_product(a, b)?
+    assert p.size()? == a.size()? * b.size()?
+    for j in 0..b.size()? {
+        for i in 0..a.size()? {
+            let expected = a.at(i)? + rest.at(b.at(j)?)?
+            assert p.at(i + a.size()? * j)? == expected
+            assert p.at_coord(ints([i, j]))? == expected
+        }
+    }
+    same_offsets(p, zipped_product(a, b)?)?
+    same_offsets(p, tiled_product(a, b)?)?
+    same_offsets(p, flat_product(a, b)?)?
+}
+
+test "logical product fills gaps and strides over repeated blocks" {
+    for m in 1..=4 {
+        for n in 1..=4 {
+            let a = row_major(ints([m, n]))?
+            for d in 0..=3 {
+                verify_product(a, matrix(2, 3, d, 2*d)?)?
+                verify_product(line(m, 0)?, line(n, d)?)?
+            }
+            verify_product(line(m, 3)?, line(3*n, 1)?)?
+        }
+    }
+    let a = matrix(2, 3, 1, 2)?
+    let b = matrix(3, 2, 2, 1)?
+    assert zipped_product(a, b)?.text() == "((2,3),(3,2)):((1,2),(12,6))"
+    assert tiled_product(a, b)?.rank() == 3
+    assert flat_product(a, b)?.rank() == 4
+    assert (try logical_product(line(4, 3)?, line(5, 1)?)).is_err()
+}
+
+test "blocked and raked products interleave coordinates in opposite orders" {
+    for m in 1..=4 {
+        for n in 1..=4 {
+            let a = row_major(ints([m, n]))?
+            let b = matrix(3, 2, 1, 4)?
+            let blocked = blocked_product(a, b)?
+            let raked = raked_product(a, b)?
+            assert blocked.size()? == m*n*6 && raked.size()? == m*n*6
+            for i in 0..m*n {
+                for j in 0..6 {
+                    let x = i%m
+                    let y = i/m
+                    let u = j%3
+                    let v = j/3
+                    let expected = x*n + y + m*n*(u + v*4)
+                    assert blocked.at(x + m*(u + 3*(y + n*v)))? == expected
+                    assert raked.at(u + 3*(x + m*(v + 2*y)))? == expected
+                }
+            }
+        }
+    }
+    let a = line(3, 1)?
+    let b = matrix(2, 3, 3, 1)?
+    let r = raked_product(a, b)?
+    let p = blocked_product(a, b)?
+    for i in 0..18 {
+        assert p.at(i)? == i%3 + 3*b.at(i/3)?
+        assert r.at(i)? == i/2%3 + 3*b.at(i%2 + 2*(i/6))?
+    }
+}
+
+test "zipped per-mode product places copies in each mode's gaps" {
+    let a = matrix(2, 3, 1, 2)?
+    let ts = Vec.new<Layout>()
+    ts.push(line(2, 3)?)
+    ts.push(line(2, 1)?)
+    let z = zipped_product(a, ts)?
+    assert z.size()? == 24
+    same_offsets(z, tiled_product(a, ts)?)?
+    same_offsets(z, flat_product(a, ts)?)?
+    for j in 0..4 {
+        for i in 0..6 {
+            assert z.at(i + 6*j)? == i + 6*(j%2) + j/2
+        }
+    }
+}
+
+test "slice recovers fixed offsets and every kept coordinate" {
+    for x in 0..=2 {
+        for y in 0..=4 {
+            let l = make(nested(3, 2, 4), nested(x, y, 7))?
+            let all = slice(l, .Keep)?
+            same_offsets(l, all.0)?
+            assert all.1 == 0
+            for a in 0..3 {
+                let tail = slice(l, .Tuple([.Fixed(a), .Keep]))?
+                assert tail.0.size()? == 8
+                for j in 0..8 {
+                    assert tail.0.at(j)? + tail.1 == a*x + j%2*y + j/2*7
+                }
+                for b in 0..2 {
+                    let c = SliceCoord.Tuple([.Keep, .Tuple([.Fixed(b), .Keep])])
+                    let pair = slice(l, c)?
+                    assert pair.0.size()? == 12
+                    assert pair.1 == b*y
+                    for k in 0..4 {
+                        let fixed = SliceCoord.Tuple([.Fixed(a), .Tuple([.Fixed(b), .Fixed(k)])])
+                        let point = slice(l, fixed)?
+                        let expected = a*x + b*y + k*7
+                        assert point.0.size()? == 1 && point.0.at(0)? == 0
+                        assert point.1 == expected
+                        assert pair.0.at(a + 3*k)? + pair.1 == expected
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "swizzle is a blockwise involution with the specified XOR mask" {
+    for bits in 0..=4 {
+        for base in 0..=3 {
+            for shift in bits..=5 {
+                let s = Swizzle { bits, base, shift }
+                let block = 1u64 << (bits + base + shift)
+                for b in 0..2 {
+                    let seen = Set.new<u64>()
+                    for i in 0..block {
+                        let x = b*block + i
+                        let y = s.at(x)
+                        let src = (x / (1u64 << (base + shift))) % (1u64 << bits)
+                        assert y == (x ^ (src * (1u64 << base)))
+                        assert y / block == b
+                        assert seen.insert(y)
+                        assert s.at(y) == x
+                    }
+                }
+            }
+        }
+    }
+    let far = Swizzle { bits: 2, base: std.u64.MAX, shift: 1 }
+    assert far.at(55) == 55
+    let wide = Swizzle { bits: 64, base: 0, shift: 1 }
+    assert wide.at(7) == 4
+}
+
+test "invalid inputs and overflow fail without trapping" {
+    let max = std.u64.MAX
+    let s = nested(2, 3, 4)
+    let l = col_major(s)?
+    assert (try make(s, ints([1, 2, 6]))).is_err()
+    assert (try make(int(4), ints([1]))).is_err()
+    assert (try col_major(ints([]))).is_err()
+    assert (try row_major(nested(1, 0, 2))).is_err()
+    assert (try idx2crd(0, int(0))).is_err()
+    assert (try l.at_coord(ints([1, 1, 1]))).is_err()
+    assert (try l.mode(2)).is_err()
+    assert (try int(4).mode(1)).is_err()
+    assert (try slice(l, .Tuple([.Keep]))).is_err()
+    assert (try complement(l, 0)).is_err()
+    assert (try col_major(ints([max, 2]))).is_err()
+    assert (try line(2, max)).is_err()
+    assert (try line(2, 3)?.at(max)).is_err()
+    assert (try matrix(2, 2, max - 1, 2)).is_err()
+    assert (try logical_product(line(max, 1)?, line(2, 1)?)).is_err()
+    assert (try compose(line(2, max - 1)?, line(2, 3)?)).is_err()
+    assert (try complement(line(2, max - 1)?, max)).is_err()
+    let invalid = Layout { shape: s.clone(), stride: int(0) }
+    assert (try invalid.at(0)).is_err()
+    assert (try coalesce(invalid)).is_err()
+    assert (try compose(l, invalid)).is_err()
+    assert (try right_inverse(invalid)).is_err()
+}
+
+test "mode-wise tilers split independently inside nested modes" {
+    let a = make(nested(4, 3, 2), nested(1, 8, 40))?
+    let first = line(2, 1)?
+    let second = line(6, 1)?
+    let ts: Vec<Layout> = [move first, move second]
+    let c = compose_by_mode(a, ts)?
+    let z = zipped_divide(a, ts)?
+    let f = flat_divide(a, ts)?
+    same_offsets(z, f)?
+    assert c.size()? == 12 && z.size()? == 24
+    for i in 0..24 {
+        let expected = i%2 + (i/2%3)*8 + (i/6%2)*40 + (i/12)*2
+        if i < 12 { assert c.at(i)? == expected }
+        assert z.at(i)? == expected
+    }
+}
+
+test "a factored copy index stays paired with its original block mode" {
+    let a = matrix(2, 2, 1, 4)?
+    let b = line(4, 1)?
+    let p = blocked_product(a, b)?
+    let r = raked_product(a, b)?
+    assert p.rank() == 2 && r.rank() == 2
+    assert p.mode(0)?.size()? == 8 && r.mode(0)?.size()? == 8
+    for i in 0..4 {
+        for j in 0..4 {
+            let expected = i%2 + 4*(i/2) + 2*(j%2) + 8*(j/2)
+            assert p.at(i%2 + 2*j + 8*(i/2))? == expected
+            assert r.at(j + 4*(i%2) + 8*(i/2))? == expected
+        }
+    }
+}
+
+test "two-mode composition admission matches the radix divisibility rules" {
+    for radix in 2..=8 {
+        let a = matrix(radix, 4, 1, 11)?
+        for n in 2..=16 {
+            for step in 1..=16 {
+                let b = line(n, step)?
+                let result = try compose(a, b)
+                let skips = step % radix == 0
+                let room = radix / step
+                let fits = radix % step == 0 && (n <= room || n % room == 0)
+                assert result.is_ok() == (skips || fits)
+                if result is .Ok(r) { verify_composition(a, b, r)? }
+            }
+        }
+    }
+}

@@ -1,0 +1,83 @@
+"""Build the Blood generator and compile every kernel for each GPU target in parallel.
+
+python build_kernels.py [--targets sm_80 sm_90a] [--kernels transpose ...] [--out build/kernels]
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import subprocess
+
+ROOT = Path(__file__).resolve().parent
+PASSES = ["--canonicalize", "--cse", "--convert-scf-to-cf", "--convert-cf-to-llvm", "--convert-arith-to-llvm",
+          "--convert-nvvm-to-llvm", "--mem2reg", "--reconcile-unrealized-casts", "--canonicalize", "--cse"]
+# Portable targets run everywhere from their generation up. Targets ending in "a" use generation-specific ops.
+PORTABLE = ["transpose", "transpose_views", "gemm_fma", "softmax"]
+MMA = ["mma_peak_f16", "mma_peak_bf16", "gemm_mma_f16", "gemm_mma_bf16"]
+MATRIX = {"sm_75": PORTABLE, "sm_80": PORTABLE + MMA, "sm_86": PORTABLE + MMA, "sm_89": PORTABLE + MMA,
+          "sm_90": PORTABLE + MMA + ["transpose16"], "sm_100": PORTABLE + MMA + ["transpose16"],
+          "sm_90a": ["gemm_wgmma_f16", "gemm_wgmma_bf16", "chain_wgmma_f16", "chain_wgmma_bf16"],
+          "sm_100a": ["gemm_tcgen05_f16", "gemm_tcgen05_bf16",
+                      "gemm_tcgen05_pair_f16", "gemm_tcgen05_pair_bf16",
+                      "chain_tcgen05_f16", "chain_tcgen05_bf16"]}
+# height, stages, L2 strip, multiplies between copies. sm_86 and sm_89 have about 100 KB of shared memory per block, others more.
+# tune.py searches for these.
+PLANS = {"sm_80": (256, 3, 0, 4), "sm_86": (256, 2, 0, 2), "sm_89": (256, 2, 8, 2), "sm_90": (256, 3, 0, 4),
+         "sm_100": (256, 3, 0, 4),
+         "sm_90a": (128, 4, 4, 0), "sm_100a": (256, 3, 4, 0)}
+# Each block of a pair stages half of b, which leaves room for a fourth stage.
+PAIR_PLAN = (256, 4, 0, 0)
+
+
+def compile_one(gen, out, name, target, plan):
+    def run(*args, **kw):
+        r = subprocess.run([str(a) for a in args], capture_output=True, **kw)
+        if r.returncode:
+            raise RuntimeError(f"{name} {target}: {Path(args[0]).name} failed\n{(r.stdout + r.stderr).decode()[:2000]}")
+        return r.stdout + r.stderr
+
+    base = out / f"{name}.{target}"
+    path = lambda ext: base.with_name(base.name + ext)
+    args = plan if re.match("gemm_(mma|wgmma|tcgen05)", name) else []
+    path(".mlir").write_bytes(run(gen, name, *args))
+    run("mlir-opt", path(".mlir"), *PASSES, "-o", path(".low"))
+    run("mlir-translate", "--mlir-to-llvmir", path(".low"), "-o", path(".ll"))
+    if "alloca" in path(".ll").read_text():
+        raise RuntimeError(f"{name} {target}: a register was not promoted")
+    run("llc", "-O3", "-mtriple=nvptx64-nvidia-cuda", f"-mcpu={target}", path(".ll"), "-o", path(".ptx"))
+    log = run("ptxas", "-v", f"-arch={target}", path(".ptx"), "-o", path(".cubin")).decode()
+    if not re.search(r"\b0 bytes spill stores, 0 bytes spill loads", log):
+        raise RuntimeError(f"{name} {target}: register spills\n{log}")
+    notes = [line for line in log.splitlines() if re.search("warning|advisory|serializ|performance", line, re.I)]
+    if notes:  # ptxas warns here when it has to serialize wgmma.
+        raise RuntimeError(f"{name} {target}: " + "\n".join(notes[:5]))
+    return f"{name:16} {target:8} {re.search(r'(\d+) registers', log)[1]:>3} registers"
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--targets", nargs="+", default=list(MATRIX), choices=list(MATRIX))
+    p.add_argument("--kernels", nargs="+")
+    p.add_argument("--plan", nargs=4, type=int, metavar=("HEIGHT", "STAGES", "STRIP", "GAP"), help="override the tensor-core plan")
+    p.add_argument("--out", type=Path, default=ROOT / "build" / "kernels")
+    opts = p.parse_args()
+    out = opts.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    gen = out / ("generate.exe" if os.name == "nt" else "generate")
+    subprocess.run(["blood", "build", "-o", gen], cwd=ROOT / "kernel", check=True)
+    jobs = [(name, t) for t in opts.targets for name in MATRIX[t] if not opts.kernels or name in opts.kernels]
+    failed = 0
+    with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+        futures = [pool.submit(compile_one, gen, out, n, t, opts.plan or (PAIR_PLAN if "_pair_" in n else PLANS.get(t, []))) for n, t in jobs]
+        for f in futures:
+            try:
+                print(f.result(), flush=True)
+            except RuntimeError as e:
+                failed += 1
+                print("FAIL", e, flush=True)
+    raise SystemExit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()

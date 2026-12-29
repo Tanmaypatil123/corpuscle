@@ -1,0 +1,222 @@
+namespace hg.tensor
+
+// Interpret the same digit lists that apply lowers to GPU operations.
+priv fn evaluate(ds: [Digit], inputs: [u64]) -> u64 {
+    let sum = 0u64
+    for d in ds {
+        let x = inputs[d.input] / d.divisor
+        if d.modulus != 0 { x = x % d.modulus }
+        sum += x * d.stride
+    }
+    sum
+}
+
+test "fixed coordinates decode nested modes before the swizzle" {
+    let shape = hg.layout.tup([hg.layout.ints([4, 2]), hg.layout.int(4), hg.layout.int(8)])
+    let stride = hg.layout.tup([hg.layout.ints([8, 128]), hg.layout.int(32), hg.layout.int(1)])
+    let l = hg.layout.make(shape, stride)?
+    let s = hg.layout.Swizzle { bits: 3, base: 0, shift: 3 }
+    let plan = cut(l, [true, false, true])?
+    for x in 0..8 {
+        for z in 0..8 {
+            let base = evaluate(plan.digits, [x, z])
+            for y in 0..4 {
+                let off = base + plan.kept.at(y)?
+                assert off == l.at_coord(hg.layout.ints([x, y, z]))?
+                assert s.at(off) == (off ^ (x % 4 + y % 2 * 4))
+            }
+        }
+    }
+    let k = hg.gpu.kernel("slice", 32, 1, 1)
+    let ptr = k.shared(1024)
+    let v = make_tensor(mut k, ptr, .F32, l, s)?
+    let tid = k.tid()
+    let z = k.int(3)
+    let part = slice(mut k, v, [.Fixed(tid), .Keep, .Fixed(z)])?
+    assert part.layout().text() == plan.kept.text()
+    let _ = part.index(mut k, 2)?
+    let ir = k.finish()
+    assert ir.find("arith.addi")? < ir.find("arith.xori")?
+    assert (try slice(mut k, v, [.Keep])).is_err()
+}
+
+test "thread coordinates invert permuted and interleaved thread layouts" {
+    let shape = hg.layout.tup([hg.layout.ints([2, 4]), hg.layout.int(3)])
+    let steps = hg.layout.tup([hg.layout.ints([12, 1]), hg.layout.int(4)])
+    let t = hg.layout.make(shape, steps)?
+    let digits = thread_digits(t)?
+    let l = hg.layout.row_major(hg.layout.ints([16, 9]))?
+    let p = partition_cut(l, thread_tiler(t)?)?
+    let seen = Set.new<u64>()
+    for tid in 0..t.size()? {
+        let xy = [evaluate(ds, [tid]) for ds in digits]
+        assert t.at_coord(hg.layout.ints(xy))? == tid
+        let base = evaluate(p.digits, xy)
+        for i in 0..p.kept.size()? {
+            let off = base + p.kept.at(i)?
+            assert off == (xy[0] + 8*(i%2))*9 + xy[1] + 3*(i/2)
+            assert seen.insert(off)
+        }
+    }
+    assert seen.len() == l.size()?
+    let bad = hg.layout.make(hg.layout.ints([2, 2]), hg.layout.ints([1, 1]))?
+    assert (try thread_digits(bad)).is_err()
+}
+
+priv struct Access { block: Cut, thread: Cut }
+
+priv fn access(l: hg.layout.Layout, tiles: [hg.layout.Layout], threads: [hg.layout.Layout]) -> Access fails { hg.layout.LayoutError } {
+    let block = tile_cut(l, tiles)?
+    let thread = partition_cut(block.kept, threads)?
+    Access { block: move block, thread: move thread }
+}
+
+priv fn sample(p: Access, block: [u64], thread: [u64], i: u64) -> u64 fails { hg.layout.LayoutError } {
+    evaluate(p.block.digits, block) + evaluate(p.thread.digits, thread) + p.thread.kept.at(i)?
+}
+
+test "a singleton row still has distinct coordinates past its edge" {
+    let l = hg.layout.make(hg.layout.ints([1, 7]), hg.layout.ints([0, 1]))?
+    let axes = identity(l)?
+    let t = hg.layout.row_major(hg.layout.ints([2, 2]))?
+    let ts = thread_tiler(t)?
+    let line = hg.layout.col_major(hg.layout.int(4))?
+    let tiles = [line.clone(), move line]
+    let row = access(axes[0], tiles, ts)?
+    let col = access(axes[1], tiles, ts)?
+    let valid = Set.new<u64>()
+    for bx in 0..2 {
+        for tid in 0..4 {
+            let xy = [tid/2, tid%2]
+            for i in 0..4 {
+                let x = sample(row, [0, bx], xy, i)?
+                let y = sample(col, [0, bx], xy, i)?
+                assert x == tid/2 + 2*(i%2) && y == 4*bx + tid%2 + 2*(i/2)
+                if x < 1 && y < 7 { assert valid.insert(y) }
+            }
+        }
+    }
+    assert valid.len() == 7
+}
+
+test "all 256 threads cover full and partial transpose tiles once in both directions" {
+    let t = hg.layout.row_major(hg.layout.ints([8, 32]))?
+    let digits = thread_digits(t)?
+    let ts = thread_tiler(t)?
+    let line = hg.layout.col_major(hg.layout.int(32))?
+    let tiles = [line.clone(), move line]
+    let shape = hg.layout.ints([32, 32])
+    let normal = partition_cut(hg.layout.row_major(shape)?, ts)?
+    let transposed = partition_cut(hg.layout.col_major(shape)?, ts)?
+    let sw = hg.layout.Swizzle { bits: 5, base: 0, shift: 5 }
+    let bound = 1u64 << 31
+    let l = hg.layout.make(hg.layout.ints([bound, bound]), hg.layout.ints([0, 1]))?
+    let axes = identity(l)?
+    let row = access(axes[0], tiles, ts)?
+    let col = access(axes[1], tiles, ts)?
+    let off = access(l, tiles, ts)?
+    assert off.thread.kept.size()? == 4
+    let src = Set.new<u64>()
+    let dst = Set.new<u64>()
+    for by in 0..2 {
+        for bx in 0..3 {
+            let writes = Set.new<u64>()
+            let reads = Set.new<u64>()
+            let staged = Vec.filled(1024, std.u64.MAX)
+            for phase in 0..2 {
+                for tid in 0..256 {
+                    let xy = [evaluate(ds, [tid]) for ds in digits]
+                    for i in 0..4 {
+                        let r = tid/32 + 8*i
+                        let c = tid%32
+                        let block = if phase == 0 { [by, bx] } else { [bx, by] }
+                        let x = sample(row, block, xy, i)?
+                        let y = sample(col, block, xy, i)?
+                        assert x == 32*block[0] + r && y == 32*block[1] + c
+                        let pitch = if phase == 0 { 67u64 } else { 35 }
+                        let address = x*pitch + sample(off, block, xy, i)?
+                        assert address == x*pitch + y
+                        if phase == 0 {
+                            let slot = sw.at(evaluate(normal.digits, xy) + normal.kept.at(i)?)
+                            assert slot == r*32 + (c ^ r)
+                            assert writes.insert(slot)
+                            if x < 35 && y < 67 {
+                                assert src.insert(address)
+                                staged[slot] = address
+                            }
+                        } else {
+                            let slot = sw.at(evaluate(transposed.digits, xy) + transposed.kept.at(i)?)
+                            assert slot == c*32 + (r ^ c)
+                            assert reads.insert(slot)
+                            if x < 67 && y < 35 {
+                                assert dst.insert(address)
+                                assert staged[slot] == y*67 + x
+                            } else {
+                                assert staged[slot] == std.u64.MAX
+                            }
+                        }
+                    }
+                }
+            }
+            assert writes.len() == 1024 && reads.len() == 1024
+        }
+    }
+    for i in 0..35*67 { assert src.contains(i) && dst.contains(i) }
+}
+
+test "views divide by layout or by mode and fragments use compact logical order" {
+    let k = hg.gpu.kernel("fragments", 8, 4, 8)
+    let a = k.param(.Global)
+    let m = k.param(.I32)
+    let n = k.param(.I32)
+    let tid = k.tid()
+    let ptr = k.shared(128)
+    let shape = hg.layout.ints([4, 8])
+    let l = hg.layout.row_major(shape)?
+    let tile = make_tensor(mut k, ptr, .F32, l, hg.gpu.PLAIN)?
+    let line = hg.layout.col_major(hg.layout.int(2))?
+    let modes: Vec<hg.layout.Layout> = [line.clone(), line.clone()]
+    assert zipped_divide(tile, modes)?.layout().text() == hg.layout.zipped_divide(l, modes)?.text()
+    assert zipped_divide(tile, line)?.layout().text() == hg.layout.zipped_divide(l, line)?.text()
+    let src = matrix(mut k, a, .F32, 4, 8, n)?
+    let threads = hg.layout.col_major(hg.layout.ints([2, 4]))?
+    let g = local_partition(mut k, src, threads, tid)?
+    let s = local_partition(mut k, tile, threads, tid)?
+    let f = make_like(mut k, g)?
+    let h = make_like(mut k, s)?
+    let guard = predicates(mut k, g, [m, n])?
+    assert guard.len() == 4
+    copy_if(mut k, guard, g, f)?
+    copy_elements(mut k, f, h)?
+    copy_elements(mut k, h, s)?
+    copy_elements(mut k, s, f)?
+    copy_if(mut k, guard, f, g)?
+    copy_elements(mut k, s, s)?
+    copy_elements(mut k, g, g)?
+    for i in 0..4 {
+        let c = hg.layout.ints([i%2, i/2])
+        assert f.layout.at_coord(c)? == i
+        let x = f.get_coord(mut k, c)?
+        h.set(mut k, i, x)
+        let y = h.get(mut k, i)
+        f.set_coord(mut k, c, y)?
+    }
+    assert (try copy_elements(mut k, g, tile)).is_err()
+    assert (try predicates(mut k, g, [m])).is_err()
+    assert (try copy_if(mut k, [m], g, f)).is_err()
+    let ir = k.finish()
+    assert ir.contains("llvm.alloca") && ir.contains("arith.extsi")
+}
+
+test "transpose retains launch contract and guards both sides of the barrier" {
+    let ir = transpose_views()?
+    assert ir.starts_with("// kernel=transpose_views block=256 smem=4096 tile=32x32 cluster=1\n")
+    assert ir.contains("@transpose_views(%v0: !llvm.ptr<1>, %v1: !llvm.ptr<1>, %v2: i32, %v3: i32)")
+    let halves = ir.split("nvvm.barrier")
+    assert halves.len() == 2
+    for half in halves {
+        assert half.split("scf.if").len() == 5
+        assert half.split("llvm.load").len() == 5
+        assert half.split("llvm.store").len() == 5
+    }
+}

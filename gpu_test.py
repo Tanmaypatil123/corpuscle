@@ -1,0 +1,482 @@
+"""Check and time compiled hemoglobin kernels. Runs anywhere with a CUDA driver and NumPy."""
+import argparse
+import ctypes as c
+import json
+import os
+from pathlib import Path
+import re
+import time
+from statistics import median
+
+import numpy as np
+
+GUARD = 0x5A
+
+
+class Cuda:
+    def __init__(self):
+        self.lib = c.WinDLL("nvcuda.dll") if os.name == "nt" else c.CDLL("libcuda.so.1")
+        self("cuInit", 0)
+        ctx, name, major, minor = c.c_void_p(), c.create_string_buffer(256), c.c_int(), c.c_int()
+        self("cuDeviceGetName", name, 256, 0)
+        self("cuDeviceComputeCapability", c.byref(major), c.byref(minor), 0)
+        self("cuDevicePrimaryCtxRetain", c.byref(ctx), 0)
+        self("cuCtxSetCurrent", ctx)
+        self.name, self.sm = name.value.decode(), major.value * 10 + minor.value
+        self.events = [c.c_void_p(), c.c_void_p()]
+        for e in self.events:
+            self("cuEventCreate", c.byref(e), 0)
+
+    def __call__(self, name, *args):
+        status = getattr(self.lib, name)(*args)
+        if status:
+            msg = c.c_char_p()
+            self.lib.cuGetErrorString(status, c.byref(msg))
+            raise RuntimeError(f"{name} failed ({status}): {msg.value}")
+
+    def upload(self, array):
+        raw = np.ascontiguousarray(array)
+        p = c.c_void_p()
+        self("cuMemAlloc_v2", c.byref(p), c.c_size_t(max(raw.nbytes, 16)))
+        if raw.nbytes:
+            self("cuMemcpyHtoD_v2", p, c.c_void_p(raw.ctypes.data), c.c_size_t(raw.nbytes))
+        return p
+
+    def download(self, p, like):
+        out = np.empty_like(like)
+        self("cuMemcpyDtoH_v2", c.c_void_p(out.ctypes.data), p, c.c_size_t(out.nbytes))
+        return out
+
+    def finish(self, seconds=20):
+        """Wait for the GPU, but not forever. A deadlocked kernel can only be cleared by ending the process."""
+        self("cuEventRecord", self.events[1], None)
+        deadline = time.monotonic() + seconds
+        while (status := self.lib.cuEventQuery(self.events[1])) == 600:  # CUDA_ERROR_NOT_READY
+            if time.monotonic() > deadline:
+                print("GPU HUNG: a kernel did not finish", flush=True)
+                os._exit(3)
+            time.sleep(0.0005)
+        if status:
+            self("cuCtxSynchronize")
+
+    def filled(self, size):
+        """Allocate size bytes of guard pattern, or return None when they do not fit."""
+        free, total, p = c.c_size_t(), c.c_size_t(), c.c_void_p()
+        self("cuMemGetInfo_v2", c.byref(free), c.byref(total))
+        if free.value < size + 2**29:
+            return None
+        self("cuMemAlloc_v2", c.byref(p), c.c_size_t(size))
+        self("cuMemsetD8_v2", p, c.c_ubyte(GUARD), c.c_size_t(size))
+        return p
+
+    def tensor_map(self, p, kind, rows, cols, pitch, box_rows):
+        """Encode a TMA view of a pitched matrix: box_rows x 64 boxes, 128-byte swizzle, zero fill outside."""
+        raw = (c.c_uint64 * 24)()
+        aligned = (c.addressof(raw) + 63) // 64 * 64
+        self("cuTensorMapEncodeTiled", c.c_void_p(aligned), {"f16": 6, "bf16": 9}[kind], 2, p,
+             (c.c_uint64 * 2)(cols, rows), (c.c_uint64 * 1)(pitch * 2), (c.c_uint32 * 2)(64, box_rows),
+             (c.c_uint32 * 2)(1, 1), 0, 3, 3, 0)
+        return self.upload(np.frombuffer(c.string_at(aligned, 128), np.uint8))
+
+    def free(self, *ptrs):
+        for p in ptrs:
+            self("cuMemFree_v2", p)
+
+
+class Kernel:
+    def __init__(self, cuda, folder, name, target):
+        head = (folder / f"{name}.{target}.mlir").read_text().splitlines()[0]
+        self.block, self.smem, self.tile_m, self.tile_n, self.cluster = map(int, re.fullmatch(r"// kernel=\w+ block=(\d+) smem=(\d+) tile=(\d+)x(\d+) cluster=(\d+)", head).groups())
+        self.tma = "wgmma" in name or "tcgen05" in name
+        self.cuda, self.module, self.fn = cuda, c.c_void_p(), c.c_void_p()
+        cuda("cuModuleLoad", c.byref(self.module), os.fsencode(folder / f"{name}.{target}.cubin"))
+        cuda("cuModuleGetFunction", c.byref(self.fn), self.module, name.encode())
+        # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES lifts the 48 KB default.
+        cuda("cuFuncSetAttribute", self.fn, 8, self.smem)
+
+    def launch(self, grid, *args):
+        values = [a if isinstance(a, c.c_void_p) else c.c_int(a) for a in args]
+        params = (c.c_void_p * len(values))(*(c.addressof(v) for v in values))
+        self.cuda("cuLaunchKernel", self.fn, *grid, 1, self.block, 1, 1, self.smem, None, params, None)
+
+    def time_us(self, grid, *args, warmup=5, trials=15, batch=5):
+        for _ in range(warmup):
+            self.launch(grid, *args)
+        out = []
+        for _ in range(trials):
+            self.cuda("cuEventRecord", self.cuda.events[0], None)
+            for _ in range(batch):
+                self.launch(grid, *args)
+            self.cuda("cuEventRecord", self.cuda.events[1], None)
+            self.cuda("cuEventSynchronize", self.cuda.events[1])
+            ms = c.c_float()
+            self.cuda("cuEventElapsedTime", c.byref(ms), *self.cuda.events)
+            out.append(ms.value * 1000 / batch)
+        return median(out)
+
+
+def up(x, n):
+    return (x + n - 1) // n
+
+
+def encode(x, kind):
+    if kind == "bf16":  # Round to nearest, ties to even.
+        u = x.astype(np.float32).view(np.uint32)
+        return ((u + 0x7FFF + (u >> 16 & 1)) >> 16).astype(np.uint16)
+    return x.astype(np.float16 if kind == "f16" else np.float32)
+
+
+def decode(x, kind):
+    return (x.astype(np.uint32) << 16).view(np.float32) if kind == "bf16" else x.astype(np.float32)
+
+
+def pitched(x, pitch, kind):
+    """Pad rows with NaN so reading past a row poisons the result."""
+    full = np.full((x.shape[0], pitch), np.nan, np.float32)
+    full[:, :x.shape[1]] = x
+    return encode(full, kind)
+
+
+def shifted(p, size):
+    return c.c_void_p(p.value + size)
+
+
+def guarded(rows, pitch, dtype):
+    x = np.empty((rows + 3, pitch), dtype)
+    x.view(np.uint8)[:] = GUARD
+    return x
+
+
+def check(out, want, label):
+    want = np.ascontiguousarray(want)
+    rows, cols = want.shape
+    if not np.array_equal(out[:rows, :cols].view(np.uint8), want.view(np.uint8)):
+        bad = np.argwhere(out[:rows, :cols] != want)
+        raise AssertionError(f"{label}: {len(bad)} wrong of {want.size}, first {bad[:3].tolist()}")
+    check_guards(out, rows, cols, label)
+
+
+def check_guards(out, rows, cols, label):
+    if (out[:rows, cols:].copy().view(np.uint8) != GUARD).any() or (out[rows:].copy().view(np.uint8) != GUARD).any():
+        raise AssertionError(f"{label}: wrote outside the output")
+
+
+def test_transpose(cuda, kernel):
+    rng = np.random.default_rng(7)
+    for rows, cols in [(1, 1), (1, 77), (32, 32), (33, 31), (257, 100), (1024, 2048)]:
+        x = rng.integers(0, 2**32, (rows, cols), dtype=np.uint32)
+        out = guarded(cols, rows, np.uint32)
+        a, b = cuda.upload(x), cuda.upload(out)
+        kernel.launch((up(cols, 32), up(rows, 32)), a, b, rows, cols)
+        check(cuda.download(b, out), x.T, f"transpose {rows}x{cols}")
+        cuda.free(a, b)
+    a, b = [cuda.upload(np.zeros((8192, 8192), np.float32)) for _ in range(2)]
+    us = kernel.time_us((256, 256), a, b, 8192, 8192)
+    cuda.free(a, b)
+    return dict(cases=6, large=large_transpose(cuda, kernel), size="8192x8192", us=us, GB_s=2 * 8192 * 8192 * 4 / us / 1000)
+
+
+def large_transpose(cuda, kernel):
+    """Element offsets past 2^31. Needs 17 GB, so small GPUs skip it."""
+    rows, cols = 65536, 32769
+    size = rows * cols * 4
+    a = cuda.filled(size)
+    b = cuda.filled(size) if a else None
+    if not b:
+        cuda.free(*[p for p in (a,) if p])
+        return "skipped: memory"
+    cuda("cuMemsetD32_v2", a, c.c_uint(0x12345678), c.c_size_t(rows * cols))
+    kernel.launch((up(cols, 32), up(rows, 32)), a, b, rows, cols)
+    last = cuda.download(shifted(b, (cols - 1) * rows * 4), np.empty((1, rows), np.uint32))
+    cuda.free(a, b)
+    check(last, np.full((1, rows), 0x12345678, np.uint32), "large transpose")
+    return "pass"
+
+
+class Gemm:
+    """Launch c = a @ b through whichever interface the kernel has. a, b and out are arrays or device pointers."""
+
+    def __init__(self, cuda, kernel, kind, m, n, k, lda, ldb, ldc, a, b, out, grid_rows=65535):
+        self.cuda, self.kernel, self.out, self.owned, self.calls = cuda, kernel, out, [], []
+        pa, pb, self.pc = [x if isinstance(x, c.c_void_p) else self.own(cuda.upload(x)) for x in (a, b, out)]
+        if 0 in (m, n):
+            return
+        size = 4 if kind == "f32" else 2
+        tile_m, tile_n = kernel.tile_m, kernel.tile_n
+        # A TMA view cannot be empty. With k = 0 the kernel never reads it.
+        map_b = self.own(cuda.tensor_map(pb, kind, max(k, 1), n, ldb, 64)) if kernel.tma else None
+        # CUDA allows 65535 blocks in y, so tall matrices take several launches.
+        for row in range(0, m, grid_rows * tile_m):
+            rows = min(m - row, grid_rows * tile_m)
+            grid = up(n, tile_n) * kernel.cluster, up(rows, tile_m)
+            a_row, c_row = shifted(pa, row * lda * size), shifted(self.pc, row * ldc * size)
+            if kernel.tma:
+                map_a = self.own(cuda.tensor_map(a_row, kind, rows, max(k, 1), lda, 128))
+                self.calls.append((grid, map_a, map_b, c_row, rows, n, k, ldc))
+            else:
+                self.calls.append((grid, a_row, pb, c_row, rows, n, k, lda, ldb, ldc))
+
+    def own(self, p):
+        self.owned.append(p)
+        return p
+
+    def launch(self):
+        for call in self.calls:
+            self.kernel.launch(*call)
+
+    def result(self):
+        self.launch()
+        self.cuda.finish()
+        return self.cuda.download(self.pc, self.out)
+
+    def close(self):
+        self.cuda.free(*self.owned)
+
+
+def multiply(cuda, kernel, kind, a, b, pad=5, **opts):
+    """Run one case with NaN-padded inputs and a guarded output. An odd pad leaves output rows unaligned."""
+    (m, k), n = a.shape, b.shape[1]
+    lda, ldb, ldc = up(k, 8) * 8 + 8, up(n, 8) * 8 + 16, n + pad
+    out = guarded(m, ldc, encode(np.zeros(1), kind).dtype)
+    g = Gemm(cuda, kernel, kind, m, n, k, lda, ldb, ldc, pitched(a, lda, kind), pitched(b, ldb, kind), out, **opts)
+    try:
+        return g.result()
+    finally:
+        g.close()
+
+
+def small_ints(rng, kind, m, n, k):
+    """Integer operands whose product is exact in the output type, so any difference is a bug."""
+    hi = 4 if kind == "f32" else 2
+    a, b = rng.integers(-hi, hi, (m, k), endpoint=True), rng.integers(-hi, hi, (k, n), endpoint=True)
+    limit = {"f32": 2**24, "f16": 2048, "bf16": 256}[kind]
+    if k > 1000 or abs(a @ b).max() > limit:
+        a = a * (rng.random(a.shape) < (160 / k if k > 1000 else 0.1))
+    assert abs(a @ b).max() <= limit
+    return a, b
+
+
+def large_gemm(cuda, kernel, kind):
+    """Element offsets past 2^31 in c, then in a. Only the rows beyond the limit are checked."""
+    m, n, k, pitch, first = 32777, 8, 8, 65536, 32760
+    a, b = small_ints(np.random.default_rng(5), kind, m, n, k)
+    want = encode(a @ b, kind)
+    row = pitch * want.itemsize
+    big = cuda.filled(m * row)
+    if not big:
+        return "skipped: memory"
+    tail = shifted(big, first * row)
+    try:
+        g = Gemm(cuda, kernel, kind, m, n, k, 16, 24, pitch, pitched(a, 16, kind), pitched(b, 24, kind), big)
+        g.launch()
+        got = cuda.download(tail, np.empty((m - first, pitch), want.dtype))
+        g.close()
+        check(got, want[first:], f"gemm {kind} large c")
+        rows = pitched(a[first:], pitch, kind)
+        cuda("cuMemcpyHtoD_v2", tail, c.c_void_p(rows.ctypes.data), c.c_size_t(rows.nbytes))
+        g = Gemm(cuda, kernel, kind, m, n, k, pitch, 24, n + 5, big, pitched(b, 24, kind), guarded(m, n + 5, want.dtype))
+        got = g.result()
+        g.close()
+        check(got[first:], want[first:], f"gemm {kind} large a")
+    finally:
+        cuda.free(big)
+    return "pass"
+
+
+def wide_pitch(cuda, kernel, kind):
+    """Rows so far apart that 16 or 32 of them pass 2^31 elements, first in a and then in b."""
+    size = 4 if kind == "f32" else 2
+    row, rows, other = 2**28 // size, 33, 8
+    big = cuda.filled(rows * row * size)
+    if not big:
+        return "skipped: memory"
+    try:
+        for name, m, n, k in (("a", rows, other, other), ("b", other, other, rows)):
+            a, b = small_ints(np.random.default_rng(6), kind, m, n, k)
+            want, far = encode(a @ b, kind), encode(a if name == "a" else b, kind)
+            for i in range(rows):
+                line = np.ascontiguousarray(far[i])
+                cuda("cuMemcpyHtoD_v2", shifted(big, i * row * size), c.c_void_p(line.ctypes.data), c.c_size_t(line.nbytes))
+            lda, ldb = (row, 24) if name == "a" else (up(k, 8) * 8, row)
+            pa, pb = (big, pitched(b, ldb, kind)) if name == "a" else (pitched(a, lda, kind), big)
+            g = Gemm(cuda, kernel, kind, m, n, k, lda, ldb, n + 5, pa, pb, guarded(m, n + 5, want.dtype))
+            got = g.result()
+            g.close()
+            check(got, want, f"gemm {kind} wide pitch {name}")
+    finally:
+        cuda.free(big)
+    return "pass"
+
+
+def test_gemm(cuda, kernel, kind, bench):
+    rng = np.random.default_rng(11)
+    # The last four cover empty k, many trips around the staging ring, several launches, and aligned output rows.
+    shapes = [(1, 1, 1), (16, 16, 16), (17, 5, 9), (128, 128, 64), (129, 127, 65), (64, 300, 200), (300, 200, 513),
+              (130, 257, 0), (129, 257, 8193), (1100, 40, 70), (600, 584, 130)]
+    failures = []
+
+    def case(label, test):
+        try:
+            return test()
+        except AssertionError as e:
+            failures.append(str(e))
+
+    for m, n, k in shapes:
+        a, b = small_ints(rng, kind, m, n, k)
+        opts = {1100: dict(grid_rows=2), 600: dict(pad=8)}.get(m, {})
+        label = f"gemm {kind} {m}x{n}x{k}"
+        case(label, lambda: check(multiply(cuda, kernel, kind, a, b, **opts), encode(a @ b, kind), label))
+    # With k = 1 every product is exact in FP32, or rounded once for FP32, so rounding is checked bit for bit.
+    a, b = [decode(encode(rng.uniform(1, 2, shape) * rng.choice([-1, 1], shape), kind), kind) for shape in ((150, 1), (1, 270))]
+    case("rounding", lambda: check(multiply(cuda, kernel, kind, a, b), encode(a * b, kind), f"gemm {kind} rounding"))
+    # Random reals against a float64 reference.
+    m = n = k = 512
+    a, b = [decode(encode(x, kind), kind) for x in rng.standard_normal((2, m, k), dtype=np.float32)]
+    out = multiply(cuda, kernel, kind, a, b)
+    case("guards", lambda: check_guards(out, m, n, f"gemm {kind} random"))
+    # Elementwise FP32 accumulation bound plus one rounding to the output type. Unwritten guards fail it.
+    ref = a.astype(np.float64) @ b.astype(np.float64)
+    err = float((np.abs(decode(out[:m, :n], kind) - ref) / (np.abs(a).astype(np.float64) @ np.abs(b))).max())
+    limit = (k + 1) * 2**-24 + {"f32": 0, "f16": 2**-11, "bf16": 2**-8}[kind]
+    if not err <= limit:
+        failures.append(f"gemm {kind} scaled error {err} over {limit}")
+    large = case("large", lambda: large_gemm(cuda, kernel, kind))
+    wide = case("wide", lambda: wide_pitch(cuda, kernel, kind))
+    if failures:
+        raise AssertionError("; ".join(failures))
+    s = bench
+    zero = encode(np.zeros((s, s)), kind)
+    g = Gemm(cuda, kernel, kind, s, s, s, s, s, s, zero, zero, zero)
+    us = kernel.time_us(*g.calls[0])
+    g.close()
+    return dict(cases=len(shapes) + 2, large=large, wide=wide, scaled_error=err, size=f"{s}^3", us=us, TFLOPs=2 * s**3 / us / 1e6)
+
+
+def test_softmax(cuda, kernel):
+    rng = np.random.default_rng(3)
+    worst = 0
+    for m, n in [(1, 1), (3, 31), (8, 32), (9, 33), (70, 1000)]:
+        x = (rng.standard_normal((m, n)) * 10).astype(np.float32)
+        x[rng.random((m, n)) < 0.2] = -np.inf  # Masked scores must come out as exactly zero.
+        x[:, 0] = 1
+        x[m // 2] = x[m // 2] if m == 1 else -np.inf  # One row with everything masked gives zeros.
+        padded = np.full((m, n + 3), np.nan, np.float32)
+        padded[:, :n] = x
+        out = guarded(m, n + 5, np.float32)
+        a, b = cuda.upload(padded), cuda.upload(out)
+        kernel.launch((1, up(m, 8)), a, b, m, n, n + 3, n + 5)
+        got = cuda.download(b, out)
+        cuda.free(a, b)
+        check_guards(got, m, n, f"softmax {m}x{n}")
+        peak = x.max(1, keepdims=True)
+        e = np.exp(x.astype(np.float64) - np.where(np.isinf(peak), 0, peak))
+        want, have = e / np.maximum(e.sum(1, keepdims=True), 1e-300), got[:m, :n]
+        if not np.array_equal(have == 0, want < 2**-126):
+            raise AssertionError(f"softmax {m}x{n}: zeros in the wrong places")
+        some = want >= 2**-126
+        worst = max(worst, float((np.abs(have - want)[some] / want[some]).max()))
+    if not worst < 1e-5:
+        raise AssertionError(f"softmax relative error {worst}")
+    return dict(cases=5, relative_error=worst)
+
+
+def test_transpose16(cuda, kernel):
+    rng = np.random.default_rng(7)
+    for rows, cols in [(1, 1), (1, 77), (64, 64), (65, 63), (257, 100), (1024, 2048)]:
+        x = rng.integers(0, 2**16, (rows, cols), dtype=np.uint16)
+        out = guarded(cols, rows, np.uint16)
+        a, b = cuda.upload(x), cuda.upload(out)
+        kernel.launch((up(cols, 64), up(rows, 64)), a, b, rows, cols)
+        check(cuda.download(b, out), x.T, f"transpose16 {rows}x{cols}")
+        cuda.free(a, b)
+    return dict(cases=6)
+
+
+def test_chain(cuda, kernel, kind):
+    """o = (q k^T) v. Small integers keep every step exact, so any difference is a bug."""
+    rng, d = np.random.default_rng(13), 64
+    limit = {"f16": 2048, "bf16": 256}[kind]
+    shapes = [(1, 1), (64, 128), (128, 128), (65, 129), (129, 127), (300, 1000), (200, 0)]
+    for m, n in shapes:
+        q, k = [rng.integers(-2, 2, (rows, d), endpoint=True) * (rng.random((rows, d)) < 0.5) for rows in (m, n)]
+        v = rng.integers(-2, 2, (n, d), endpoint=True)
+        scores = q @ k.T
+        assert abs(scores).max(initial=0) <= limit
+        want = encode(scores @ v, kind)
+        pq, pk, pv = [cuda.upload(pitched(x, d + 16, kind) if len(x) else np.zeros(d + 16, np.uint16)) for x in (q, k, v)]
+        out = guarded(m, d + 16, want.dtype)
+        po = cuda.upload(out)
+        maps = [cuda.tensor_map(p, kind, max(rows, 1), d, d + 16, box)
+                for p, rows, box in ((pq, m, kernel.tile_m), (pk, n, 128), (pv, n, 128), (po, m, kernel.tile_m))]
+        kernel.launch((1, up(m, kernel.tile_m)), *maps, m, n)
+        cuda.finish()
+        got = cuda.download(po, out)
+        cuda.free(pq, pk, pv, po, *maps)
+        check(got, want, f"chain {kind} {m}x{n}")
+    return dict(cases=len(shapes))
+
+
+def test_peak(cuda, kernel):
+    out, blocks, iters = cuda.upload(np.zeros(256, np.float32)), 2048, 2000
+    us = kernel.time_us((blocks, 1), out, iters, warmup=2, trials=5, batch=1)
+    cuda.free(out)
+    return dict(us=us, TFLOPs=blocks * iters * 8 * 16 * 4096 / us / 1e6)
+
+
+TESTS = {
+    "mma_peak_f16": (80, test_peak),
+    "mma_peak_bf16": (80, test_peak),
+    "transpose": (75, test_transpose),
+    "transpose_views": (75, test_transpose),
+    "transpose16": (90, test_transpose16),
+    "softmax": (75, test_softmax),
+    "chain_wgmma_f16": (90, lambda c_, k: test_chain(c_, k, "f16")),
+    "chain_wgmma_bf16": (90, lambda c_, k: test_chain(c_, k, "bf16")),
+    "chain_tcgen05_f16": (100, lambda c_, k: test_chain(c_, k, "f16")),
+    "chain_tcgen05_bf16": (100, lambda c_, k: test_chain(c_, k, "bf16")),
+    "gemm_fma": (75, lambda c_, k: test_gemm(c_, k, "f32", 2048)),
+    "gemm_mma_f16": (80, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
+    "gemm_mma_bf16": (80, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
+    "gemm_wgmma_f16": (90, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
+    "gemm_wgmma_bf16": (90, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
+    "gemm_tcgen05_f16": (100, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
+    "gemm_tcgen05_bf16": (100, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
+    "gemm_tcgen05_pair_f16": (100, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
+    "gemm_tcgen05_pair_bf16": (100, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
+}
+
+
+def run(folder, names=None):
+    cuda, report = Cuda(), {}
+    for name in names or TESTS:
+        need, test = TESTS[name]
+        found = [f for f in folder.glob(f"{name}.sm_*.cubin") if re.search(rf"sm_{cuda.sm}a?\.cubin$", f.name)]
+        if cuda.sm < need or not found:
+            if names:
+                report[name] = dict(error=f"no build of {name} for sm_{cuda.sm}")
+            continue
+        target = found[0].name.split(".")[1]
+        if any("(700)" in r.get("error", "") for r in report.values()):
+            report[name] = dict(target=target, error="not run: an earlier kernel crashed the GPU context")
+            continue
+        try:
+            report[name] = dict(target=target, **test(cuda, Kernel(cuda, folder, name, target)))
+        except (AssertionError, RuntimeError) as e:
+            report[name] = dict(target=target, error=str(e))
+        print(name, report[name], flush=True)
+    return dict(gpu=cuda.name, sm=cuda.sm, kernels=report)
+
+
+def failed(result):
+    """True when any kernel failed or nothing ran."""
+    return not result["kernels"] or any("error" in r for r in result["kernels"].values())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("names", nargs="*")
+    opts = parser.parse_args()
+    result = run(opts.folder, opts.names)
+    (opts.folder / f"gpu_sm{result['sm']}.json").write_text(json.dumps(result, indent=2) + "\n")
+    raise SystemExit(failed(result))

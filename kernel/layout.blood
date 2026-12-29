@@ -1,0 +1,610 @@
+namespace hg.layout
+
+pub enum IntTuple { Int { value: u64 }, Tuple { items: Vec<IntTuple> } }
+pub struct Layout { pub shape: IntTuple, pub stride: IntTuple }
+
+@derive(Copy, Eq, Show)
+pub enum LayoutError {
+    EmptyTuple, ZeroExtent, Incongruent, BadMode, BadCoordinate, Overflow,
+    StrideDivisibility, ShapeDivisibility, Carry, Overlap, NotInjective,
+}
+
+priv fn mul(a: u64, b: u64) -> u64 fails { LayoutError } {
+    if b != 0 && a > std.u64.MAX / b { fail .Overflow }
+    a * b
+}
+
+priv fn add(a: u64, b: u64) -> u64 fails { LayoutError } {
+    if a > std.u64.MAX - b { fail .Overflow }
+    a + b
+}
+
+pub fn int(n: u64) -> IntTuple { .Int(n) }
+pub fn tup(move items: Vec<IntTuple>) -> IntTuple { .Tuple(move items) }
+pub fn ints(ns: [u64]) -> IntTuple { tup([int(n) for n in ns]) }
+
+pub fn IntTuple.rank(t: IntTuple) -> u64 {
+    match t { .Int(_) => 1, .Tuple(xs) => xs.len() }
+}
+
+pub fn IntTuple.depth(t: IntTuple) -> u64 {
+    let depth = 0u64
+    if t is .Tuple(xs) {
+        for x in xs { depth = std.num.max(depth, x.depth() + 1) }
+    }
+    depth
+}
+
+pub fn IntTuple.product(t: IntTuple) -> u64 fails { LayoutError } {
+    if t is .Int(n) { return n }
+    let p = 1u64
+    if t is .Tuple(xs) {
+        for x in xs { p = mul(p, x.product()?)? }
+    }
+    p
+}
+
+priv fn collect(t: IntTuple, mut values: Vec<u64>) {
+    match t {
+        .Int(n) => values.push(n),
+        .Tuple(xs) => { for x in xs { collect(x, mut values) } },
+    }
+}
+
+pub fn IntTuple.flatten(t: IntTuple) -> Vec<u64> {
+    let values: Vec<u64> = []
+    collect(t, mut values)
+    values
+}
+
+pub fn IntTuple.mode(t: IntTuple, i: u64) -> IntTuple fails { LayoutError } {
+    if i >= t.rank() { fail .BadMode }
+    match t { .Int(n) => int(n), .Tuple(xs) => xs[i].clone() }
+}
+
+pub fn IntTuple.equal(t: IntTuple, other: IntTuple) -> bool {
+    match (t, other) {
+        (.Int(a), .Int(b)) => a == b,
+        (.Tuple(a), .Tuple(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !a[i].equal(b[i]) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn equal(a: IntTuple, b: IntTuple) -> bool { a.equal(b) }
+
+pub fn IntTuple.text(t: IntTuple) -> str {
+    match t {
+        .Int(n) => "$n",
+        .Tuple(xs) => {
+            let s = "("
+            for i in 0..xs.len() {
+                if i != 0 { s.push(",") }
+                s.push(xs[i].text())
+            }
+            s.push(")")
+            s
+        },
+    }
+}
+
+priv fn extent(s: IntTuple) -> u64 fails { LayoutError } {
+    match s {
+        .Int(n) => {
+            if n == 0 { fail .ZeroExtent }
+            n
+        },
+        .Tuple(xs) => {
+            if xs.is_empty() { fail .EmptyTuple }
+            let p = 1u64
+            for x in xs { p = mul(p, extent(x)?)? }
+            p
+        },
+    }
+}
+
+// Return the largest offset while checking shape/stride congruence.
+priv fn span(s: IntTuple, d: IntTuple) -> u64 fails { LayoutError } {
+    match (s, d) {
+        (.Int(n), .Int(step)) => {
+            if n == 0 { fail .ZeroExtent }
+            mul(n - 1, step)?
+        },
+        (.Tuple(xs), .Tuple(ds)) => {
+            if xs.len() != ds.len() { fail .Incongruent }
+            if xs.is_empty() { fail .EmptyTuple }
+            let total = 0u64
+            for i in 0..xs.len() { total = add(total, span(xs[i], ds[i])?)? }
+            total
+        },
+        _ => fail .Incongruent,
+    }
+}
+
+priv fn checked(move l: Layout) -> Layout fails { LayoutError } {
+    let _ = l.size()?
+    let _ = l.cosize()?
+    l
+}
+
+pub fn make(shape: IntTuple, stride: IntTuple) -> Layout fails { LayoutError } {
+    checked(Layout { shape: shape.clone(), stride: stride.clone() })?
+}
+
+pub fn Layout.text(l: Layout) -> str { "${l.shape.text()}:${l.stride.text()}" }
+pub fn Layout.rank(l: Layout) -> u64 { l.shape.rank() }
+pub fn Layout.size(l: Layout) -> u64 fails { LayoutError } { extent(l.shape)? }
+pub fn Layout.cosize(l: Layout) -> u64 fails { LayoutError } { add(span(l.shape, l.stride)?, 1)? }
+
+pub fn Layout.mode(l: Layout, i: u64) -> Layout fails { LayoutError } {
+    checked(Layout { shape: l.shape.mode(i)?, stride: l.stride.mode(i)? })?
+}
+
+priv fn compact(s: IntTuple, row: bool, mut step: u64) -> IntTuple fails { LayoutError } {
+    match s {
+        .Int(n) => {
+            if n == 0 { fail .ZeroExtent }
+            let d = if n == 1 { 0u64 } else { step }
+            step = mul(step, n)?
+            int(d)
+        },
+        .Tuple(xs) => {
+            if xs.is_empty() { fail .EmptyTuple }
+            let ds = Vec.filled(xs.len(), int(0))
+            for i in 0..xs.len() {
+                let j = if row { xs.len() - 1 - i } else { i }
+                ds[j] = compact(xs[j], row, mut step)?
+            }
+            tup(move ds)
+        },
+    }
+}
+
+pub fn col_major(shape: IntTuple) -> Layout fails { LayoutError } {
+    let step = 1u64
+    Layout { shape: shape.clone(), stride: compact(shape, false, mut step)? }
+}
+
+pub fn row_major(shape: IntTuple) -> Layout fails { LayoutError } {
+    let step = 1u64
+    Layout { shape: shape.clone(), stride: compact(shape, true, mut step)? }
+}
+
+// A scalar coordinate can index an entire subtree. Only its last digit is unbounded.
+priv fn digit(mut rest: u64, n: u64, last: bool) -> u64 fails { LayoutError } {
+    if n == 0 { fail .ZeroExtent }
+    if last { return rest }
+    let value = rest % n
+    rest = rest / n
+    value
+}
+
+priv fn decode(mut rest: u64, s: IntTuple, last: bool) -> IntTuple fails { LayoutError } {
+    match s {
+        .Int(n) => int(digit(mut rest, n, last)?),
+        .Tuple(xs) => {
+            let coords: Vec<IntTuple> = []
+            for i in 0..xs.len() {
+                coords.push(decode(mut rest, xs[i], last && i + 1 == xs.len())?)
+            }
+            tup(move coords)
+        },
+    }
+}
+
+pub fn idx2crd(idx: u64, shape: IntTuple) -> IntTuple fails { LayoutError } {
+    let _ = extent(shape)?
+    let rest = idx
+    decode(mut rest, shape, true)?
+}
+
+priv fn linear(mut rest: u64, s: IntTuple, d: IntTuple, last: bool) -> u64 fails { LayoutError } {
+    match (s, d) {
+        (.Int(n), .Int(step)) => mul(digit(mut rest, n, last)?, step)?,
+        (.Tuple(xs), .Tuple(ds)) => {
+            if xs.len() != ds.len() { fail .Incongruent }
+            if xs.is_empty() { fail .EmptyTuple }
+            let offset = 0u64
+            for i in 0..xs.len() {
+                let part = linear(mut rest, xs[i], ds[i], last && i + 1 == xs.len())?
+                offset = add(offset, part)?
+            }
+            offset
+        },
+        _ => fail .Incongruent,
+    }
+}
+
+pub fn crd2idx(coord: IntTuple, shape: IntTuple, stride: IntTuple) -> u64 fails { LayoutError } {
+    if coord is .Int(i) {
+        let rest = i
+        return linear(mut rest, shape, stride, true)?
+    }
+    match (coord, shape, stride) {
+        (.Tuple(cs), .Tuple(xs), .Tuple(ds)) => {
+            if xs.len() != ds.len() { fail .Incongruent }
+            if cs.len() != xs.len() { fail .BadCoordinate }
+            if xs.is_empty() { fail .EmptyTuple }
+            let offset = 0u64
+            for i in 0..xs.len() {
+                offset = add(offset, crd2idx(cs[i], xs[i], ds[i])?)?
+            }
+            offset
+        },
+        _ => fail .BadCoordinate,
+    }
+}
+
+pub fn Layout.at(l: Layout, idx: u64) -> u64 fails { LayoutError } {
+    let rest = idx
+    linear(mut rest, l.shape, l.stride, true)?
+}
+
+pub fn Layout.at_coord(l: Layout, coord: IntTuple) -> u64 fails { LayoutError } {
+    crd2idx(coord, l.shape, l.stride)?
+}
+
+@derive(Copy)
+pub struct Swizzle { pub bits: u64, pub base: u64, pub shift: u64 }
+
+pub fn Swizzle.at(s: Swizzle, offset: u64) -> u64 {
+    if s.base >= 64 || s.shift >= 64 - s.base { return offset }
+    let mask = if s.bits >= 64 { std.u64.MAX } else { (1u64 << s.bits) - 1 }
+    offset ^ (((offset >> (s.base + s.shift)) & mask) << s.base)
+}
+
+@derive(Copy)
+priv struct Axis { n: u64, d: u64, weight: u64 = 1 }
+
+priv fn axes(l: Layout) -> Vec<Axis> fails { LayoutError } {
+    let _ = l.cosize()?
+    let ns = l.shape.flatten()
+    let ds = l.stride.flatten()
+    let result: Vec<Axis> = []
+    let weight = 1u64
+    for i in 0..ns.len() {
+        result.push(Axis { n: ns[i], d: ds[i], weight })
+        weight = mul(weight, ns[i])?
+    }
+    result
+}
+
+priv fn scalar(n: u64, d: u64) -> Layout {
+    Layout { shape: int(n), stride: int(d) }
+}
+
+priv fn pack(xs: [Axis]) -> Layout fails { LayoutError } {
+    if xs.is_empty() { return scalar(1, 0) }
+    if xs.len() == 1 { return checked(scalar(xs[0].n, xs[0].d))? }
+    checked(Layout {
+        shape: tup([int(x.n) for x in xs]),
+        stride: tup([int(x.d) for x in xs]),
+    })?
+}
+
+pub fn flatten(l: Layout) -> Layout fails { LayoutError } {
+    let xs = axes(l)?
+    pack(xs)?
+}
+
+priv fn merge(mut xs: Vec<Axis>, n: u64, d: u64) fails { LayoutError } {
+    if n == 1 { return }
+    if !xs.is_empty() {
+        let i = xs.len() - 1
+        if d % xs[i].n == 0 && d / xs[i].n == xs[i].d {
+            xs[i].n = mul(xs[i].n, n)?
+            return
+        }
+    }
+    xs.push(Axis { n, d })
+}
+
+priv fn reduced(l: Layout, extend: bool) -> Vec<Axis> fails { LayoutError } {
+    let xs = axes(l)?
+    let result: Vec<Axis> = []
+    for x in xs { merge(mut result, x.n, x.d)? }
+    // A final unit mode still determines the stride past the domain.
+    let last = xs[xs.len() - 1]
+    if extend && last.n == 1 { result.push(last) }
+    result
+}
+
+pub fn coalesce(l: Layout) -> Layout fails { LayoutError } {
+    let xs = reduced(l, false)?
+    pack(xs)?
+}
+
+priv fn group(move parts: Vec<Layout>) -> Layout fails { LayoutError } {
+    let ns: Vec<IntTuple> = []
+    let ds: Vec<IntTuple> = []
+    for p in move parts {
+        ns.push(move p.shape)
+        ds.push(move p.stride)
+    }
+    checked(Layout { shape: tup(move ns), stride: tup(move ds) })?
+}
+
+// Factor one RHS progression through the successive radices of the LHS.
+priv fn progression(xs: [Axis], n: u64, d: u64, mut used: Vec<u64>) -> Layout fails { LayoutError } {
+    if d == 0 || n == 1 { return scalar(n, 0) }
+    let rest = n
+    let step = d
+    let result: Vec<Axis> = []
+    for i in 0..xs.len() {
+        let x = xs[i]
+        if i + 1 == xs.len() {
+            merge(mut result, rest, mul(step, x.d)?)?
+            break
+        }
+        if step % x.n == 0 {
+            step = step / x.n
+            continue
+        }
+        if x.n % step != 0 { fail .StrideDivisibility }
+        let take = std.num.min(rest, x.n / step)
+        if rest % take != 0 { fail .ShapeDivisibility }
+
+        // Independent RHS modes must not jointly carry across a stride break.
+        let contribution = (take - 1) * step
+        if contribution >= x.n - used[i] { fail .Carry }
+        used[i] = used[i] + contribution
+        merge(mut result, take, mul(step, x.d)?)?
+        rest = rest / take
+        if rest == 1 { break }
+        step = 1
+    }
+    pack(result)?
+}
+
+priv fn compose_tree(xs: [Axis], s: IntTuple, d: IntTuple, mut used: Vec<u64>) -> Layout fails { LayoutError } {
+    match (s, d) {
+        (.Int(n), .Int(step)) => progression(xs, n, step, mut used)?,
+        (.Tuple(ns), .Tuple(ds)) => {
+            let parts: Vec<Layout> = []
+            for i in 0..ns.len() {
+                parts.push(compose_tree(xs, ns[i], ds[i], mut used)?)
+            }
+            group(move parts)?
+        },
+        _ => fail .Incongruent,
+    }
+}
+
+pub fn compose(a: Layout, b: Layout) -> Layout fails { LayoutError } {
+    let _ = b.cosize()?
+    let _ = b.size()?
+    let xs = reduced(a, true)?
+    let used = Vec.filled(xs.len(), 0u64)
+    compose_tree(xs, b.shape, b.stride, mut used)?
+}
+
+priv fn by_stride(l: Layout) -> Vec<Axis> fails { LayoutError } {
+    let xs = axes(l)?
+    let active = [x for x in xs if x.n > 1 && x.d != 0]
+    active.sort_by { a, b => a.d.cmp(b.d) }
+    active
+}
+
+pub fn complement(l: Layout, cosize: u64) -> Layout fails { LayoutError } {
+    if cosize == 0 { fail .ZeroExtent }
+    let xs = by_stride(l)?
+    let gaps: Vec<Axis> = []
+    let next = 1u64
+    // Fill missing radices between the occupied stride intervals.
+    for x in xs {
+        if x.d < next { fail .Overlap }
+        if x.d % next != 0 { fail .StrideDivisibility }
+        merge(mut gaps, x.d / next, next)?
+        next = mul(x.d, x.n)?
+    }
+    merge(mut gaps, 1 + (cosize - 1) / next, next)?
+    pack(gaps)?
+}
+
+pub fn right_inverse(l: Layout) -> Layout fails { LayoutError } {
+    let xs = by_stride(l)?
+    let result: Vec<Axis> = []
+    let next = 1u64
+    for x in xs {
+        if x.d == next {
+            merge(mut result, x.n, x.weight)?
+            next = mul(next, x.n)?
+        }
+    }
+    pack(result)?
+}
+
+pub fn left_inverse(l: Layout) -> Layout fails { LayoutError } {
+    for x in axes(l)? {
+        if x.n > 1 && x.d == 0 { fail .NotInjective }
+    }
+    // In the completed bijection every original offset has gap coordinate zero.
+    let gaps = complement(l, l.cosize()?)?
+    right_inverse(group([l.clone(), move gaps])?)?
+}
+
+pub fn logical_divide(l: Layout, tiler: Layout) -> Layout fails { LayoutError } {
+    let rest = complement(tiler, l.size()?)?
+    compose(l, group([tiler.clone(), move rest])?)?
+}
+
+pub fn logical_product(l: Layout, tiler: Layout) -> Layout fails { LayoutError } {
+    let target = mul(l.size()?, tiler.cosize()?)?
+    let copies = compose(complement(l, target)?, tiler)?
+    group([l.clone(), move copies])?
+}
+
+@derive(Copy)
+priv enum Operation { Compose, Divide, Product }
+
+priv fn per_mode(l: Layout, tilers: [Layout], op: Operation) -> Layout fails { LayoutError } {
+    let _ = l.cosize()?
+    if tilers.len() > l.rank() { fail .BadMode }
+    let parts: Vec<Layout> = []
+    for i in 0..l.rank() {
+        let x = l.mode(i)?
+        if i >= tilers.len() {
+            parts.push(move x)
+        } else {
+            parts.push(match op {
+                .Compose => compose(x, tilers[i])?,
+                .Divide => logical_divide(x, tilers[i])?,
+                .Product => logical_product(x, tilers[i])?,
+            })
+        }
+    }
+    group(move parts)?
+}
+
+pub fn compose_by_mode(a: Layout, tilers: [Layout]) -> Layout fails { LayoutError } {
+    per_mode(a, tilers, .Compose)?
+}
+
+pub fn divide_by_mode(l: Layout, tilers: [Layout]) -> Layout fails { LayoutError } {
+    per_mode(l, tilers, .Divide)?
+}
+
+// A single layout tiles the linear domain. A sequence tiles corresponding modes.
+pub trait Tiler {
+    fn zipped(t: Self, l: Layout, product: bool) -> Layout fails { LayoutError }
+}
+
+impl Tiler for Layout {
+    fn zipped(t: Layout, l: Layout, product: bool) -> Layout fails { LayoutError } {
+        if product { logical_product(l, t)? } else { logical_divide(l, t)? }
+    }
+}
+
+priv fn zip_modes(l: Layout, ts: [Layout], product: bool) -> Layout fails { LayoutError } {
+    let op = if product { Operation.Product } else { Operation.Divide }
+    let pairs = per_mode(l, ts, op)?
+    let tile: Vec<Layout> = []
+    let rest: Vec<Layout> = []
+    for i in 0..pairs.rank() {
+        let p = pairs.mode(i)?
+        if i < ts.len() {
+            tile.push(p.mode(0)?)
+            rest.push(p.mode(1)?)
+        } else {
+            rest.push(move p)
+        }
+    }
+    group([group(move tile)?, group(move rest)?])?
+}
+
+impl Tiler for Vec<Layout> {
+    fn zipped(t: Vec<Layout>, l: Layout, product: bool) -> Layout fails { LayoutError } {
+        zip_modes(l, t, product)?
+    }
+}
+
+impl Tiler for [Layout] {
+    fn zipped(t: [Layout], l: Layout, product: bool) -> Layout fails { LayoutError } {
+        zip_modes(l, t, product)?
+    }
+}
+
+priv fn unpack(z: Layout, flat: bool) -> Layout fails { LayoutError } {
+    let parts: Vec<Layout> = []
+    for i in 0..2 {
+        let part = z.mode(i)?
+        if i == 0 && !flat {
+            parts.push(move part)
+        } else {
+            for j in 0..part.rank() { parts.push(part.mode(j)?) }
+        }
+    }
+    group(move parts)?
+}
+
+pub fn zipped_divide<T: Tiler>(l: Layout, tiler: T) -> Layout fails { LayoutError } {
+    tiler.zipped(l, false)?
+}
+
+pub fn tiled_divide<T: Tiler>(l: Layout, tiler: T) -> Layout fails { LayoutError } {
+    unpack(zipped_divide(l, tiler)?, false)?
+}
+
+pub fn flat_divide<T: Tiler>(l: Layout, tiler: T) -> Layout fails { LayoutError } {
+    unpack(zipped_divide(l, tiler)?, true)?
+}
+
+pub fn zipped_product<T: Tiler>(l: Layout, tiler: T) -> Layout fails { LayoutError } {
+    tiler.zipped(l, true)?
+}
+
+pub fn tiled_product<T: Tiler>(l: Layout, tiler: T) -> Layout fails { LayoutError } {
+    unpack(zipped_product(l, tiler)?, false)?
+}
+
+pub fn flat_product<T: Tiler>(l: Layout, tiler: T) -> Layout fails { LayoutError } {
+    unpack(zipped_product(l, tiler)?, true)?
+}
+
+priv fn interleave(l: Layout, tiler: Layout, rake: bool) -> Layout fails { LayoutError } {
+    // Pair original modes even when composition splits a scalar tiler mode.
+    let rank = std.num.max(l.rank(), tiler.rank())
+    let padded: Vec<Layout> = []
+    let _ = tiler.cosize()?
+    for i in 0..rank {
+        padded.push(if i < tiler.rank() { tiler.mode(i)? } else { scalar(1, 0) })
+    }
+    let z = logical_product(l, group(move padded)?)?
+    let b = z.mode(1)?
+    let parts: Vec<Layout> = []
+    for i in 0..rank {
+        let x = if i < l.rank() { l.mode(i)? } else { scalar(1, 0) }
+        let y = b.mode(i)?
+        if rake {
+            parts.push(group([move y, move x])?)
+        } else {
+            parts.push(group([move x, move y])?)
+        }
+    }
+    group(move parts)?
+}
+
+pub fn blocked_product(l: Layout, tiler: Layout) -> Layout fails { LayoutError } {
+    interleave(l, tiler, false)?
+}
+
+pub fn raked_product(l: Layout, tiler: Layout) -> Layout fails { LayoutError } {
+    interleave(l, tiler, true)?
+}
+
+pub enum SliceCoord { Keep, Fixed { value: u64 }, Tuple { items: Vec<SliceCoord> } }
+
+priv fn select_modes(l: Layout, c: SliceCoord, mut offset: u64) -> Option<Layout> fails { LayoutError } {
+    match c {
+        .Keep => .Some(l.clone()),
+        .Fixed(i) => {
+            offset = add(offset, l.at(i)?)?
+            .None
+        },
+        .Tuple(cs) => {
+            if cs.len() != l.rank() || l.shape is .Int(_) { fail .BadCoordinate }
+            let parts: Vec<Layout> = []
+            for i in 0..cs.len() {
+                let kept = select_modes(l.mode(i)?, cs[i], mut offset)?
+                if move kept is .Some(part) { parts.push(move part) }
+            }
+            if parts.is_empty() { return .None }
+            if parts.len() == 1 { return .Some(parts[0].clone()) }
+            .Some(group(move parts)?)
+        },
+    }
+}
+
+pub fn slice(l: Layout, coord: SliceCoord) -> (Layout, u64) fails { LayoutError } {
+    let _ = l.cosize()?
+    let _ = l.size()?
+    let offset = 0u64
+    let kept = select_modes(l, coord, mut offset)?
+    (kept ?? scalar(1, 0), offset)
+}
+
