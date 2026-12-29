@@ -1,0 +1,368 @@
+namespace hg.tensor
+
+// A view carries the identity tensor along with the address. Each projection
+// has its own strides but undergoes the same divisions and slices.
+priv struct Axis { layout: hg.layout.Layout, base: hg.gpu.Val }
+pub struct View {
+    ptr: hg.gpu.Val, ty: hg.gpu.Ty, swizzle: hg.layout.Swizzle,
+    offset: Axis, coords: Vec<Axis>, pitch: Option<hg.gpu.Val>,
+}
+
+// For a pitched matrix this is the static part only. Use index for the complete offset.
+pub fn View.layout(v: View) -> hg.layout.Layout { v.offset.layout.clone() }
+
+// Keep the stride of singleton modes. A rounded-up tile can still step
+// past a singleton, and the predicate must see that coordinate.
+priv fn basis(s: hg.layout.IntTuple, mut step: u64) -> hg.layout.IntTuple {
+    match s {
+        .Int(n) => {
+            let d = step
+            step *= n
+            hg.layout.int(d)
+        },
+        .Tuple(xs) => hg.layout.tup([basis(x, mut step) for x in xs]),
+    }
+}
+
+priv fn identity(l: hg.layout.Layout) -> Vec<hg.layout.Layout> fails { hg.layout.LayoutError } {
+    let _ = l.size()?
+    let _ = l.cosize()?
+    let axes: Vec<hg.layout.Layout> = []
+    for i in 0..l.rank() {
+        let ds: Vec<hg.layout.IntTuple> = []
+        for j in 0..l.rank() {
+            let mode = l.shape.mode(j)?
+            let step = if i == j { 1u64 } else { 0 }
+            ds.push(basis(mode, mut step))
+        }
+        let stride = if l.shape is .Int(_) { hg.layout.int(1) } else { hg.layout.tup(move ds) }
+        axes.push(hg.layout.make(l.shape, stride)?)
+    }
+    axes
+}
+
+pub fn make_tensor(mut k: hg.gpu.Kernel, ptr: hg.gpu.Val, ty: hg.gpu.Ty, l: hg.layout.Layout,
+                   swizzle: hg.layout.Swizzle) -> View fails { hg.layout.LayoutError } {
+    let zero = k.int(0)
+    let base = if ptr.ty == hg.gpu.Ty.Global { k.long(zero) } else { zero }
+    let axes = identity(l)?
+    View { ptr, ty, swizzle, offset: Axis { layout: l.clone(), base }, pitch: .None,
+           coords: [Axis { layout: a.clone(), base: zero } for a in axes] }
+}
+
+// Factor the row stride out of the static layout. Multiplying the original
+// row by pitch once works even when division splits it into several modes.
+pub fn matrix(mut k: hg.gpu.Kernel, ptr: hg.gpu.Val, ty: hg.gpu.Ty, rows: u64, cols: u64,
+              pitch: hg.gpu.Val) -> View fails { hg.layout.LayoutError } {
+    let l = hg.layout.make(hg.layout.ints([rows, cols]), hg.layout.ints([0, 1]))?
+    let v = make_tensor(mut k, ptr, ty, l, hg.gpu.PLAIN)?
+    v.pitch = .Some(pitch)
+    v
+}
+
+// One mixed-radix digit of a fixed coordinate. A zero modulus leaves the
+// last digit unbounded, as in Layout.at.
+@derive(Copy)
+priv struct Digit { input: u64, divisor: u64, modulus: u64, stride: u64 }
+priv struct Cut { kept: hg.layout.Layout, digits: Vec<Digit> }
+
+priv fn cut(l: hg.layout.Layout, fixed: [bool]) -> Cut fails { hg.layout.LayoutError } {
+    if fixed.len() != l.rank() { fail .BadCoordinate }
+    let cs: Vec<hg.layout.SliceCoord> = []
+    let digits: Vec<Digit> = []
+    let input = 0u64
+    for i in 0..fixed.len() {
+        cs.push(if fixed[i] { .Fixed(0) } else { .Keep })
+        if !fixed[i] { continue }
+        let mode = l.mode(i)?
+        let ns = mode.shape.flatten()
+        let ds = mode.stride.flatten()
+        let divisor = 1u64
+        for j in 0..ns.len() {
+            let modulus = if j + 1 == ns.len() { 0u64 } else { ns[j] }
+            if ds[j] != 0 {
+                digits.push(Digit { input, divisor, modulus, stride: ds[j] })
+            }
+            divisor *= ns[j]
+        }
+        input += 1
+    }
+    let c = if l.shape is .Int(_) { cs[0].clone() } else { hg.layout.SliceCoord.Tuple(move cs) }
+    let pair = hg.layout.slice(l, c)?
+    Cut { kept: move pair.0, digits: move digits }
+}
+
+priv fn widen(mut k: hg.gpu.Kernel, x: hg.gpu.Val, wide: bool) -> hg.gpu.Val {
+    if wide { k.long(x) } else { x }
+}
+
+priv fn apply(mut k: hg.gpu.Kernel, base: hg.gpu.Val, digits: [Digit], inputs: [hg.gpu.Val]) -> hg.gpu.Val {
+    let wide = base.ty == hg.gpu.Ty.I64
+    let sum = base
+    for d in digits {
+        let x = inputs[d.input]
+        if d.divisor != 1 { x = k.divi(x, d.divisor) }
+        if d.modulus != 0 { x = k.remi(x, d.modulus) }
+        x = widen(mut k, x, wide)
+        if d.stride != 1 {
+            let factor = constant(mut k, d.stride, wide)
+            x = k.mul(x, factor)
+        }
+        sum = k.add(sum, x)
+    }
+    sum
+}
+
+priv fn constant(mut k: hg.gpu.Kernel, n: u64, wide: bool) -> hg.gpu.Val {
+    if wide { k.op(.I64, "arith.constant $n : i64") } else { k.int(n) }
+}
+
+priv fn project(mut k: hg.gpu.Kernel, v: View, inputs: [hg.gpu.Val],
+                plan: hg.layout.Layout -> Cut fails E) -> View fails E {
+    let out = v.clone()
+    let c = plan(v.offset.layout)?
+    out.offset = Axis { layout: move c.kept, base: apply(mut k, v.offset.base, c.digits, inputs) }
+    for a in mut out.coords {
+        let p = plan(a.layout)?
+        a.base = apply(mut k, a.base, p.digits, inputs)
+        a.layout = move p.kept
+    }
+    out
+}
+
+@derive(Copy)
+pub enum Coord { Keep, Fixed { value: hg.gpu.Val } }
+
+pub fn slice(mut k: hg.gpu.Kernel, v: View, coord: [Coord]) -> View fails { hg.layout.LayoutError } {
+    let fixed = [c is .Fixed(_) for c in coord]
+    let inputs: Vec<hg.gpu.Val> = []
+    for c in coord { if c is .Fixed(x) { inputs.push(x) } }
+    project(mut k, v, inputs) { l => cut(l, fixed)? }?
+}
+
+pub fn zipped_divide<T: hg.layout.Tiler>(v: View, tiler: T) -> View fails { hg.layout.LayoutError } {
+    let out = v.clone()
+    out.offset.layout = hg.layout.zipped_divide(v.offset.layout, tiler)?
+    for a in mut out.coords { a.layout = hg.layout.zipped_divide(a.layout, tiler)? }
+    out
+}
+
+priv fn tile_cut(l: hg.layout.Layout, ts: [hg.layout.Layout]) -> Cut fails { hg.layout.LayoutError } {
+    let divided = hg.layout.tiled_divide(l, ts)?
+    cut(divided, [i != 0 for i in 0..divided.rank()])?
+}
+
+pub fn local_tile(mut k: hg.gpu.Kernel, v: View, tiler: [hg.layout.Layout],
+                  block: [hg.gpu.Val]) -> View fails { hg.layout.LayoutError } {
+    if block.len() != v.offset.layout.rank() { fail .BadCoordinate }
+    project(mut k, v, block) { l => tile_cut(l, tiler)? }?
+}
+
+// Thread strides encode coordinate -> tid. Invert a compact permutation,
+// allowing the leaves within a mode to be interleaved with other modes.
+priv fn thread_digits(threads: hg.layout.Layout) -> Vec<Vec<Digit>> fails { hg.layout.LayoutError } {
+    let size = threads.size()?
+    if hg.layout.right_inverse(threads)?.size()? != size { fail .NotInjective }
+    let result: Vec<Vec<Digit>> = []
+    for i in 0..threads.rank() {
+        let mode = threads.mode(i)?
+        let ns = mode.shape.flatten()
+        let ds = mode.stride.flatten()
+        let weight = 1u64
+        let digits: Vec<Digit> = []
+        for j in 0..ns.len() {
+            if ns[j] > 1 {
+                let modulus = if ds[j] * ns[j] == size { 0u64 } else { ns[j] }
+                digits.push(Digit { input: 0, divisor: ds[j], modulus, stride: weight })
+            }
+            weight *= ns[j]
+        }
+        result.push(move digits)
+    }
+    result
+}
+
+priv fn thread_tiler(threads: hg.layout.Layout) -> Vec<hg.layout.Layout> fails { hg.layout.LayoutError } {
+    let ts: Vec<hg.layout.Layout> = []
+    for i in 0..threads.rank() { ts.push(hg.layout.col_major(hg.layout.int(threads.mode(i)?.size()?))?) }
+    ts
+}
+
+priv fn partition_cut(l: hg.layout.Layout, ts: [hg.layout.Layout]) -> Cut fails { hg.layout.LayoutError } {
+    let divided = hg.layout.flat_divide(l, ts)?
+    cut(divided, [i < ts.len() for i in 0..divided.rank()])?
+}
+
+pub fn local_partition(mut k: hg.gpu.Kernel, v: View, threads: hg.layout.Layout,
+                       tid: hg.gpu.Val) -> View fails { hg.layout.LayoutError } {
+    let ts = thread_tiler(threads)?
+    let zero = k.int(0)
+    let xs = [apply(mut k, zero, ds, [tid]) for ds in thread_digits(threads)?]
+    project(mut k, v, xs) { l => partition_cut(l, ts)? }?
+}
+
+priv fn value(mut k: hg.gpu.Kernel, a: Axis, i: u64) -> hg.gpu.Val fails { hg.layout.LayoutError } {
+    let delta = a.layout.at(i)?
+    if delta == 0 { return a.base }
+    let x = constant(mut k, delta, a.base.ty == hg.gpu.Ty.I64)
+    k.add(a.base, x)
+}
+
+pub fn View.coord(v: View, mut k: hg.gpu.Kernel, i: u64) -> Vec<hg.gpu.Val> fails { hg.layout.LayoutError } {
+    let xs: Vec<hg.gpu.Val> = []
+    for a in v.coords { xs.push(value(mut k, a, i)?) }
+    xs
+}
+
+// Kernel.index swizzles its dot product. Here the unswizzled base is
+// already part of the sum, so swizzle the complete element offset once.
+priv fn swizzle(mut k: hg.gpu.Kernel, x: hg.gpu.Val, s: hg.layout.Swizzle) -> hg.gpu.Val {
+    let wide = x.ty == hg.gpu.Ty.I64
+    let width = if wide { 64u64 } else { 32 }
+    if s.bits == 0 || s.base >= width || s.shift >= width - s.base { return x }
+    let from = constant(mut k, s.base + s.shift, wide)
+    let to = constant(mut k, s.base, wide)
+    let mask = constant(mut k, std.u64.MAX >> (64 - std.num.min(s.bits, width)), wide)
+    let hi = k.shr(x, from)
+    let bits = k.and(hi, mask)
+    let moved = k.shl(bits, to)
+    k.xor(x, moved)
+}
+
+pub fn View.index(v: View, mut k: hg.gpu.Kernel, i: u64) -> hg.gpu.Val fails { hg.layout.LayoutError } {
+    let off = value(mut k, v.offset, i)?
+    if v.pitch is .Some(pitch) {
+        let wide = off.ty == hg.gpu.Ty.I64
+        let row = value(mut k, v.coords[0], i)?
+        let r = widen(mut k, row, wide)
+        let d = widen(mut k, pitch, wide)
+        let start = k.mul(r, d)
+        off = k.add(start, off)
+    }
+    swizzle(mut k, off, v.swizzle)
+}
+
+pub struct Fragment { layout: hg.layout.Layout, ty: hg.gpu.Ty, regs: Vec<hg.gpu.Reg> }
+
+pub fn make_like(mut k: hg.gpu.Kernel, v: View) -> Fragment fails { hg.layout.LayoutError } {
+    let layout = hg.layout.col_major(v.offset.layout.shape)?
+    let zero = k.op(v.ty, "llvm.mlir.zero : ${v.ty.mlir()}")
+    let regs: Vec<hg.gpu.Reg> = []
+    for _i in 0..layout.size()? { regs.push(k.reg(zero)) }
+    Fragment { layout: move layout, ty: v.ty, regs: move regs }
+}
+
+pub fn Fragment.get(f: Fragment, mut k: hg.gpu.Kernel, i: u64) -> hg.gpu.Val { k.get(f.regs[i]) }
+pub fn Fragment.set(f: Fragment, mut k: hg.gpu.Kernel, i: u64, x: hg.gpu.Val) requires x.ty == f.ty {
+    k.set(f.regs[i], x)
+}
+pub fn Fragment.get_coord(f: Fragment, mut k: hg.gpu.Kernel, c: hg.layout.IntTuple) -> hg.gpu.Val fails { hg.layout.LayoutError } {
+    f.get(mut k, f.layout.at_coord(c)?)
+}
+pub fn Fragment.set_coord(f: Fragment, mut k: hg.gpu.Kernel, c: hg.layout.IntTuple, x: hg.gpu.Val) fails { hg.layout.LayoutError } {
+    f.set(mut k, f.layout.at_coord(c)?, x)
+}
+
+pub trait Tensor {
+    fn count(t: Self) -> u64 fails { hg.layout.LayoutError }
+    fn element(t: Self) -> hg.gpu.Ty
+    fn read(t: Self, mut k: hg.gpu.Kernel, i: u64) -> hg.gpu.Val fails { hg.layout.LayoutError }
+    fn write(t: Self, mut k: hg.gpu.Kernel, i: u64, x: hg.gpu.Val) fails { hg.layout.LayoutError }
+}
+
+impl Tensor for Fragment {
+    fn count(f: Fragment) -> u64 fails { hg.layout.LayoutError } { f.regs.len() }
+    fn element(f: Fragment) -> hg.gpu.Ty { f.ty }
+    fn read(f: Fragment, mut k: hg.gpu.Kernel, i: u64) -> hg.gpu.Val fails { hg.layout.LayoutError } { f.get(mut k, i) }
+    fn write(f: Fragment, mut k: hg.gpu.Kernel, i: u64, x: hg.gpu.Val) fails { hg.layout.LayoutError } { f.set(mut k, i, x) }
+}
+
+impl Tensor for View {
+    fn count(v: View) -> u64 fails { hg.layout.LayoutError } { v.offset.layout.size()? }
+    fn element(v: View) -> hg.gpu.Ty { v.ty }
+    fn read(v: View, mut k: hg.gpu.Kernel, i: u64) -> hg.gpu.Val fails { hg.layout.LayoutError } {
+        let off = v.index(mut k, i)?
+        let ptr = k.offset(v.ptr, off, v.ty)
+        k.load(ptr, v.ty)
+    }
+    fn write(v: View, mut k: hg.gpu.Kernel, i: u64, x: hg.gpu.Val) fails { hg.layout.LayoutError } {
+        let off = v.index(mut k, i)?
+        let ptr = k.offset(v.ptr, off, v.ty)
+        k.store(ptr, x)
+    }
+}
+
+pub fn predicates(mut k: hg.gpu.Kernel, v: View, extents: [hg.gpu.Val]) -> Vec<hg.gpu.Val> fails { hg.layout.LayoutError } {
+    if extents.len() != v.coords.len() { fail .BadCoordinate }
+    let result: Vec<hg.gpu.Val> = []
+    for i in 0..v.count()? {
+        let xs = v.coord(mut k, i)?
+        let ok = k.lt(xs[0], extents[0])
+        for j in 1..xs.len() {
+            let inside = k.lt(xs[j], extents[j])
+            ok = k.and(ok, inside)
+        }
+        result.push(ok)
+    }
+    result
+}
+
+priv fn transfer<S: Tensor, D: Tensor>(mut k: hg.gpu.Kernel, src: S, dst: D, i: u64) fails { hg.layout.LayoutError } {
+    let x = src.read(mut k, i)?
+    dst.write(mut k, i, x)?
+}
+
+pub fn copy_if<S: Tensor, D: Tensor>(mut k: hg.gpu.Kernel, guard: [hg.gpu.Val], src: S, dst: D) fails { hg.layout.LayoutError } {
+    let n = src.count()?
+    if dst.count()? != n || src.element() != dst.element() { fail .Incongruent }
+    if !guard.is_empty() && guard.len() != n { fail .BadCoordinate }
+    for p in guard { if p.ty != hg.gpu.Ty.I1 { fail .BadCoordinate } }
+    for i in 0..n {
+        if guard.is_empty() {
+            transfer(mut k, src, dst, i)?
+        } else {
+            // Kernel.when runs its closure once at generation time and cannot propagate failures.
+            let result: Result<(), hg.layout.LayoutError> = .Ok(())
+            k.when(guard[i]) { mut k => result = try transfer(mut k, src, dst, i) }
+            result?
+        }
+    }
+}
+
+pub fn copy_elements<S: Tensor, D: Tensor>(mut k: hg.gpu.Kernel, src: S, dst: D) fails { hg.layout.LayoutError } {
+    copy_if(mut k, [], src, dst)?
+}
+
+pub fn transpose_views() -> str fails { hg.layout.LayoutError } {
+    let k = hg.gpu.kernel("transpose_views", 256, 32, 32)
+    let a = k.param(.Global)
+    let b = k.param(.Global)
+    let rows = k.param(.I32)
+    let cols = k.param(.I32)
+    let smem = k.shared(32 * 32 * 4)
+    let tid = k.tid()
+    let bx = k.block_x()
+    let by = k.block_y()
+    let shape = hg.layout.ints([32, 32])
+    let threads = hg.layout.row_major(hg.layout.ints([8, 32]))?
+    let line = hg.layout.col_major(hg.layout.int(32))?
+    let tile = [line.clone(), move line]
+    // The launch supplies actual extents. Tile the full nonnegative i32 domain.
+    let bound = 1u64 << 31
+    let src = matrix(mut k, a, .F32, bound, bound, cols)?
+    let dst = matrix(mut k, b, .F32, bound, bound, rows)?
+    let input = local_tile(mut k, src, tile, [by, bx])?
+    let output = local_tile(mut k, dst, tile, [bx, by])?
+    let normal = make_tensor(mut k, smem, .F32, hg.layout.row_major(shape)?, hg.gpu.PLAIN)?
+    let transposed = make_tensor(mut k, smem, .F32, hg.layout.col_major(shape)?, hg.gpu.PLAIN)?
+    let load = local_partition(mut k, input, threads, tid)?
+    let stage = local_partition(mut k, normal, threads, tid)?
+    let inside = predicates(mut k, load, [rows, cols])?
+    copy_if(mut k, inside, load, stage)?
+    k.barrier()
+    let read = local_partition(mut k, transposed, threads, tid)?
+    let store = local_partition(mut k, output, threads, tid)?
+    let valid = predicates(mut k, store, [cols, rows])?
+    copy_if(mut k, valid, read, store)?
+    k.finish()
+}

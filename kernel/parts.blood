@@ -1,0 +1,423 @@
+namespace hg.kernels
+
+// Small kernels that exercise the pieces an attention kernel is made of.
+
+// Softmax of each row of an m x n FP32 matrix. Scores of -infinity are masked, and a fully masked row gives
+// zeros. A warp owns a row and makes three passes over it.
+pub fn softmax() -> str {
+    let k = hg.gpu.kernel("softmax", 256, 8, 1)
+    let x = k.param(.Global)
+    let y = k.param(.Global)
+    let m = k.param(.I32)
+    let n = k.param(.I32)
+    let ldx = k.param(.I32)
+    let ldy = k.param(.I32)
+    let one = k.int(1)
+    let tx = hg.gpu.tensor(x, .F32, [ldx, one])
+    let ty = hg.gpu.tensor(y, .F32, [ldy, one])
+    let tid = k.tid()
+    let lane = k.remi(tid, 32)
+    let warp = k.divi(tid, 32)
+    let by = k.block_y()
+    let row0 = k.muli(by, 8)
+    let row = k.add(row0, warp)
+    let ours = k.lt(row, m)
+    k.when(ours) { mut k =>
+        let low = k.real("0xFF800000")
+        let none = k.zero(.F32)
+        // exp(x) = 2^(x * log2(e))
+        let scale = k.real("1.44269504")
+        let top = k.reg(low)
+        k.loop(lane, n, 32) { mut k, col =>
+            let p = k.at(tx, [row, col])
+            let v = k.load(p, .F32)
+            let old = k.get(top)
+            let new = k.fmax(old, v)
+            k.set(top, new)
+        }
+        let mine = k.get(top)
+        let highest = k.warp_reduce(.Max, mine, 32)
+        let some = k.flt(low, highest)
+        let peak = k.select(some, highest, none)
+        let sum = k.reg(none)
+        k.loop(lane, n, 32) { mut k, col =>
+            let p = k.at(tx, [row, col])
+            let v = k.load(p, .F32)
+            let d = k.fsub(v, peak)
+            let e = k.fmul(d, scale)
+            let w = k.exp2(e)
+            let old = k.get(sum)
+            let new = k.fadd(old, w)
+            k.set(sum, new)
+        }
+        let part = k.get(sum)
+        let total = k.warp_reduce(.Add, part, 32)
+        let raw = k.rcp(total)
+        let inverse = k.select(some, raw, none)
+        k.loop(lane, n, 32) { mut k, col =>
+            let p = k.at(tx, [row, col])
+            let v = k.load(p, .F32)
+            let d = k.fsub(v, peak)
+            let e = k.fmul(d, scale)
+            let w = k.exp2(e)
+            let out = k.fmul(w, inverse)
+            let q = k.at(ty, [row, col])
+            k.store(q, out)
+        }
+    }
+    k.finish()
+}
+
+// Transpose of 16-bit elements in 64 x 64 tiles, turned around in registers by ldmatrix and stmatrix.
+pub fn transpose16() -> str fails { hg.layout.LayoutError } {
+    let ty = hg.gpu.Ty.F16
+    let k = hg.gpu.kernel("transpose16", 128, 64, 64)
+    let a = k.param(.Global)
+    let b = k.param(.Global)
+    let rows = k.param(.I32)
+    let cols = k.param(.I32)
+    let one = k.int(1)
+    let src = hg.gpu.tensor(a, ty, [cols, one])
+    let dst = hg.gpu.tensor(b, ty, [rows, one])
+    let square = hg.layout.row_major(hg.layout.ints([64, 64]))?
+    let swizzle = hg.layout.Swizzle { bits: 3, base: 3, shift: 3 }
+    let pa = k.shared(64 * 64 * 2)
+    let pb = k.shared(64 * 64 * 2)
+    let ta = k.view(pa, ty, square, swizzle)
+    let tb = k.view(pb, ty, square, swizzle)
+    let tid = k.tid()
+    let by = k.block_y()
+    let bx = k.block_x()
+    let row0 = k.muli(by, 64)
+    let col0 = k.muli(bx, 64)
+    let c = k.remi(tid, 64)
+    let half = k.divi(tid, 64)
+    for i in 0..32u64 {
+        let r = k.addi(half, i * 2)
+        let gr = k.add(row0, r)
+        let gc = k.add(col0, c)
+        let in_r = k.lt(gr, rows)
+        let in_c = k.lt(gc, cols)
+        let ok = k.and(in_r, in_c)
+        k.when(ok) { mut k =>
+            let from = k.at(src, [gr, gc])
+            let v = k.load(from, ty)
+            let to = k.at(ta, [r, c])
+            k.store(to, v)
+        }
+    }
+    k.barrier()
+    let lane = k.remi(tid, 32)
+    let warp = k.divi(tid, 32)
+    let quad = k.divi(lane, 8)
+    let r8 = k.remi(lane, 8)
+    let q_lo = k.remi(quad, 2)
+    let q_hi = k.divi(quad, 2)
+    let down = k.muli(q_lo, 8)
+    let across = k.muli(q_hi, 8)
+    let line = k.add(r8, down)
+    let warp_row = k.muli(warp, 16)
+    for i in 0..4u64 {
+        let r = k.add(warp_row, line)
+        let col = k.addi(across, i * 16)
+        let from = k.at(ta, [r, col])
+        let words = k.ldmatrix(from, true)
+        // The block at (down, across) lands at (across, down).
+        let first = k.addi(across, i * 16)
+        let to_r = k.add(first, r8)
+        let to_c = k.add(warp_row, down)
+        let to = k.at(tb, [to_r, to_c])
+        k.stmatrix(to, words, false)
+    }
+    k.barrier()
+    for i in 0..32u64 {
+        let r = k.addi(half, i * 2)
+        let gr = k.add(col0, r)
+        let gc = k.add(row0, c)
+        let in_r = k.lt(gr, cols)
+        let in_c = k.lt(gc, rows)
+        let ok = k.and(in_r, in_c)
+        k.when(ok) { mut k =>
+            let from = k.at(tb, [r, c])
+            let v = k.load(from, ty)
+            let to = k.at(dst, [gr, gc])
+            k.store(to, v)
+        }
+    }
+    k.finish()
+}
+
+// Attention without the softmax: o = (q * k^T) * v, with the inner product rounded to 16 bits. q is m x 64,
+// k and v are n x 64, and o is m x 64. n streams through in tiles of 128. Matrix data only moves by TMA.
+const TILE: u64 = 128 * 128
+struct Stream { q: hg.gpu.Val, k: hg.gpu.Val, v: hg.gpu.Val, o: hg.gpu.Val, m: hg.gpu.Val, n: hg.gpu.Val }
+fn stream(mut k: hg.gpu.Kernel) -> Stream {
+    Stream { q: k.param(.Global), k: k.param(.Global), v: k.param(.Global), o: k.param(.Global), m: k.param(.I32), n: k.param(.I32) }
+}
+// The one producer thread: q once, then a tile of k and v for each stage.
+fn Stream.produce(s: Stream, mut k: hg.gpu.Kernel, once: hg.gpu.Pipe, pipe: hg.gpu.Pipe, sq: hg.gpu.Val, skv: hg.gpu.Val,
+                  row0: hg.gpu.Val, tiles: hg.gpu.Val, height: u64) {
+    let zero = k.int(0)
+    let first = once.stage(mut k, zero)
+    first.acquire(mut k, height * 128)
+    k.tma_load(sq, s.q, [zero, row0], first.full)
+    k.loop_to(tiles) { mut k, t =>
+        let st = pipe.stage(mut k, t)
+        st.acquire(mut k, 2 * TILE)
+        let at = k.muli(st.slot, 2 * TILE)
+        let to_k = k.offset(skv, at, .I8)
+        let gap = k.int(TILE)
+        let to_v = k.offset(to_k, gap, .I8)
+        let row = k.muli(t, 128)
+        k.tma_load(to_k, s.k, [zero, row], st.full)
+        k.tma_load(to_v, s.v, [zero, row], st.full)
+    }
+}
+
+// Hopper: warpgroup 0 feeds and warpgroup 1 multiplies. The inner product goes straight from its
+// accumulators into the A side of the outer one.
+pub fn chain_wgmma(ty: hg.gpu.Ty) -> str {
+    let name = if ty == hg.gpu.Ty.BF16 { "chain_wgmma_bf16" } else { "chain_wgmma_f16" }
+    let k = hg.gpu.kernel(name, 256, 64, 64)
+    let s = stream(mut k)
+    let zero = k.int(0)
+    let tid = k.tid()
+    let by = k.block_y()
+    let row0 = k.muli(by, 64)
+    let round = k.addi(s.n, 127)
+    let tiles = k.divi(round, 128)
+    let sq = k.shared(64 * 128)
+    let skv = k.shared(3 * 2 * TILE)
+    let once = k.pipe(1)
+    let pipe = k.pipe(3)
+    let feeder = k.eq(tid, zero)
+    k.when(feeder) { mut k => once.init(mut k, 1); pipe.init(mut k, 1); k.mbar_publish() }
+    k.barrier()
+    k.when(feeder) { mut k => s.produce(mut k, once, pipe, sq, skv, row0, tiles, 64) }
+    let group = k.divi(tid, 128)
+    let works = k.lt(zero, group)
+    k.when(works) { mut k =>
+        let member = k.remi(tid, 128)
+        let leader = k.eq(member, zero)
+        let blank = k.zero(.F32)
+        let inner: Vec<hg.gpu.Reg> = []
+        for _i in 0..64u64 { inner.push(k.reg(blank)) }
+        let outer: Vec<hg.gpu.Reg> = []
+        for _i in 0..32u64 { outer.push(k.reg(blank)) }
+        let q_in = once.stage(mut k, zero)
+        q_in.ready(mut k)
+        k.loop_to(tiles) { mut k, t =>
+            let st = pipe.stage(mut k, t)
+            st.ready(mut k)
+            let at = k.muli(st.slot, 2 * TILE)
+            let from_k = k.offset(skv, at, .I8)
+            for r in inner { k.set(r, blank) }
+            let da: Vec<hg.gpu.Val> = []
+            let db: Vec<hg.gpu.Val> = []
+            for i in 0..4u64 {
+                let step = k.int(i * 32)
+                let pq = k.offset(sq, step, .I8)
+                da.push(k.wgmma_desc(pq, 16))
+                let pk = k.offset(from_k, step, .I8)
+                db.push(k.wgmma_desc(pk, 16))
+            }
+            k.wgmma_fence()
+            k.wgmma_kt(ty, da, db, inner)
+            k.wgmma_commit()
+            k.wgmma_wait(0)
+            let scores: Vec<hg.gpu.Val> = []
+            for r in inner { scores.push(k.get(r)) }
+            let words: Vec<hg.gpu.Val> = []
+            for i in 0..8u64 {
+                for w in k.mma_words(ty, scores.view_of()[i*8..i*8+8]) { words.push(w) }
+            }
+            k.wgmma_fence()
+            for i in 0..8u64 {
+                let step = k.int(TILE + i * 16 * 128)
+                let pv = k.offset(from_k, step, .I8)
+                let dv = k.wgmma_desc(pv, 16)
+                k.wgmma_reg(ty, words.view_of()[i*4..i*4+4], dv, outer)
+            }
+            k.wgmma_commit()
+            k.wgmma_wait(0)
+            k.when(leader) { mut k => st.release(mut k) }
+        }
+        // q is no longer needed, so its memory holds the result for the TMA store.
+        let warp = k.divi(member, 32)
+        let warp_row = k.muli(warp, 16)
+        let held = k.held(warp_row, zero, 8)
+        let sixty_four = k.int(64)
+        let one = k.int(1)
+        let tile = hg.gpu.Tensor { ptr: sq, ty, stride: [sixty_four, one], swizzle: hg.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
+        for i in 0..16u64 {
+            let (r, c) = held.at(mut k, i * 2)
+            let x0 = k.get(outer[i * 2])
+            let x1 = k.get(outer[i * 2 + 1])
+            let lo = k.narrow(x0, ty)
+            let hi = k.narrow(x1, ty)
+            let two = k.pack(lo, hi)
+            let p = k.at(tile, [r, c])
+            k.store(p, two)
+        }
+        k.tma_fence()
+        k.barrier_of(1, 128)
+        k.when(leader) { mut k =>
+            k.tma_store(s.o, sq, [zero, row0])
+            k.tma_store_wait()
+        }
+    }
+    k.finish()
+}
+
+// Blackwell: warps 0 to 3 round the scores, warp 4 issues every MMA, and warp 5 feeds. Tensor memory holds the
+// scores in columns 0-127, their 16-bit copy in 128-191, and the result in 192-255.
+pub fn chain_tcgen05(ty: hg.gpu.Ty) -> str {
+    let name = if ty == hg.gpu.Ty.BF16 { "chain_tcgen05_bf16" } else { "chain_tcgen05_f16" }
+    let k = hg.gpu.kernel(name, 192, 128, 64)
+    let s = stream(mut k)
+    let zero = k.int(0)
+    let tid = k.tid()
+    let warp = k.divi(tid, 32)
+    let by = k.block_y()
+    let row0 = k.muli(by, 128)
+    let round = k.addi(s.n, 127)
+    let tiles = k.divi(round, 128)
+    let sq = k.shared(TILE)
+    let skv = k.shared(3 * 2 * TILE)
+    let once = k.pipe(1)
+    let pipe = k.pipe(3)
+    let bars = k.shared(24)
+    let next = k.int(1)
+    let after_next = k.int(2)
+    let scored = bars
+    let rounded = k.offset(bars, next, .I64)
+    let done = k.offset(bars, after_next, .I64)
+    let cell = k.shared(4)
+    let first = k.eq(tid, zero)
+    k.when(first) { mut k =>
+        once.init(mut k, 1)
+        pipe.init(mut k, 1)
+        k.mbar_init(scored, 1)
+        k.mbar_init(rounded, 128)
+        k.mbar_init(done, 1)
+        k.mbar_publish()
+    }
+    let first_warp = k.eq(warp, zero)
+    k.when(first_warp) { mut k =>
+        k.tmem_alloc(cell, 256)
+        k.tcgen05_fence(true)
+    }
+    k.barrier()
+    k.tcgen05_fence(false)
+    let base = k.load(cell, .I32)
+
+    let feeder_id = k.int(160)
+    let feeder = k.eq(tid, feeder_id)
+    k.when(feeder) { mut k => s.produce(mut k, once, pipe, sq, skv, row0, tiles, 128) }
+
+    let issuer_id = k.int(128)
+    let issuer = k.eq(tid, issuer_id)
+    k.when(issuer) { mut k =>
+        let q_in = once.stage(mut k, zero)
+        q_in.ready(mut k)
+        k.loop_to(tiles) { mut k, t =>
+            let st = pipe.stage(mut k, t)
+            st.ready(mut k)
+            let at = k.muli(st.slot, 2 * TILE)
+            let from_k = k.offset(skv, at, .I8)
+            let to_s = k.tmem_at(base, zero, 0)
+            for i in 0..4u64 {
+                let step = k.int(i * 32)
+                let pq = k.offset(sq, step, .I8)
+                let da = k.tcgen05_desc(pq, 16)
+                let pk = k.offset(from_k, step, .I8)
+                let db = k.tcgen05_desc(pk, 16)
+                let index = k.int(i)
+                let more = k.lt(zero, index)
+                k.tcgen05_mma_kt(ty, to_s, da, db, 128, 128, more)
+            }
+            k.tcgen05_commit(scored)
+            let parity = k.remi(t, 2)
+            k.mbar_wait(rounded, parity)
+            k.tcgen05_fence(false)
+            let to_o = k.tmem_at(base, zero, 192)
+            for i in 0..8u64 {
+                let step = k.int(TILE + i * 16 * 128)
+                let pv = k.offset(from_k, step, .I8)
+                let dv = k.tcgen05_desc(pv, 16)
+                // Sixteen 16-bit values take eight 32-bit columns.
+                let pa = k.tmem_at(base, zero, 128 + i * 8)
+                let later = k.addi(t, i)
+                let more = k.lt(zero, later)
+                k.tcgen05_mma(ty, to_o, pa, dv, 128, 64, more)
+            }
+            k.tcgen05_commit(st.empty)
+        }
+        k.tcgen05_commit(done)
+    }
+
+    let four = k.int(4)
+    let rounds = k.lt(warp, four)
+    k.when(rounds) { mut k =>
+        let warp_row = k.muli(warp, 32)
+        k.loop_to(tiles) { mut k, t =>
+            // The next scores finish only after the MMAs that read this round's copy, since MMAs run in order.
+            let parity = k.remi(t, 2)
+            k.mbar_wait(scored, parity)
+            k.tcgen05_fence(false)
+            for half in 0..2u64 {
+                let words: Vec<hg.gpu.Val> = []
+                for part in 0..2u64 {
+                    let p = k.tmem_at(base, warp_row, half * 64 + part * 32)
+                    let x = k.tmem_load(p, 32)
+                    for j in 0..16u64 {
+                        let lo = k.narrow(x[j * 2], ty)
+                        let hi = k.narrow(x[j * 2 + 1], ty)
+                        let two = k.pack(lo, hi)
+                        words.push(k.bitcast(two, .I32))
+                    }
+                }
+                let to = k.tmem_at(base, warp_row, 128 + half * 32)
+                k.tmem_store(to, words)
+            }
+            k.tcgen05_fence(true)
+            k.mbar_arrive(rounded)
+        }
+        k.mbar_wait(done, zero)
+        k.tcgen05_fence(false)
+        let some = k.lt(zero, s.n)
+        let blank = k.zero(.F32)
+        let sixty_four = k.int(64)
+        let one = k.int(1)
+        let tile = hg.gpu.Tensor { ptr: sq, ty, stride: [sixty_four, one], swizzle: hg.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
+        for part in 0..2u64 {
+            let p = k.tmem_at(base, warp_row, 192 + part * 32)
+            let x = k.tmem_load(p, 32)
+            for q in 0..4u64 {
+                let eight: Vec<hg.gpu.Val> = []
+                for j in 0..8u64 {
+                    let v = k.select(some, x[q * 8 + j], blank)
+                    eight.push(k.narrow(v, ty))
+                }
+                let word = k.pack8(eight)
+                let c = k.int(part * 32 + q * 8)
+                let to = k.at(tile, [tid, c])
+                k.store(to, word)
+            }
+        }
+        k.tma_fence()
+        k.barrier_of(1, 128)
+        k.when(first) { mut k =>
+            k.tma_store(s.o, sq, [zero, row0])
+            k.tma_store_wait()
+        }
+        k.tcgen05_fence(true)
+    }
+    k.barrier()
+    k.when(first_warp) { mut k =>
+        k.tcgen05_fence(false)
+        let p = k.tmem_at(base, zero, 0)
+        k.tmem_free(p, 256)
+    }
+    k.finish()
+}

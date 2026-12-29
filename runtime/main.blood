@@ -1,0 +1,77 @@
+namespace hg_runtime
+enum Problem { Cuda { op: str, status: i32 }, Invalid, Wrong { n: u64, index: u64 } }
+
+fn check(status: i32, op: str) fails { Problem } {
+    if status != 0 { fail .Cuda { op: op.clone(), status } }
+}
+fn cleanup(_status: i32) {}
+
+fn geometry(line: str) -> (u64, u64) fails { Problem } {
+    let fields = line.split(" ")
+    if fields.len() != 3 || fields[0] != "//" || !fields[1].starts_with("threads=") || !fields[2].starts_with("values=") {
+        fail .Invalid
+    }
+    let threads = std.num.parse_u64(fields[1].replace("threads=", "")) ?? 0
+    let values = std.num.parse_u64(fields[2].replace("values=", "")) ?? 0
+    if threads == 0 || threads > 1024 || values == 0 || values > 32 { fail .Invalid }
+    (threads, threads * values)
+}
+
+fn execute(line: str) needs { Driver, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let (threads, tile) = geometry(line)?
+    let t0 = Driver.clock()
+    check(Driver.init(0), "init")?
+    let ctx: u64 = 0
+    check(Driver.retain(mut ctx, 0), "retain")?
+    defer cleanup(Driver.release(0))
+    check(Driver.current(ctx), "current")?
+    let m: u64 = 0
+    check(Driver.load(mut m, c"vector_add.cubin"), "load")?
+    defer cleanup(Driver.unload(m))
+    let f: u64 = 0
+    check(Driver.function(mut f, m, c"vector_add"), "function")?
+    std.sys.Stdio.write_out("setup ${Driver.clock()-t0}\n")?
+    run(f, threads, tile)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, Driver } {
+        let lines = std.sys.Fs.read_text("vector_add.mlir")?.lines()
+        if lines.is_empty() {
+            std.sys.Stdio.eprintln("Missing vector_add.mlir launch header")
+            return 1
+        }
+        try {
+            execute(lines[0])?
+            0
+        } catch {
+            Problem.Cuda { op, status } => {
+                std.sys.Stdio.eprintln("CUDA $op failed with driver status $status")
+                1
+            }
+            Problem.Wrong { n, index } => {
+                std.sys.Stdio.eprintln("Output or guard mismatch for n=$n at index $index")
+                1
+            }
+            Problem.Invalid => {
+                std.sys.Stdio.eprintln("Invalid launch metadata or argument allocation failed")
+                1
+            }
+            _ => ?
+        }
+    }
+}
+
+test "launch geometry follows the generated tile" {
+    let (threads, tile) = geometry("// threads=128 values=4") ?? (0, 0)
+    assert threads == 128 && tile == 512
+    let (other, size) = geometry("// threads=64 values=3") ?? (0, 0)
+    assert other == 64 && size == 192
+}
+
+test "invalid geometry cannot launch" {
+    for line in ["bad header", "// threads=0 values=4", "// threads=1025 values=1", "// threads=32 values=0"] {
+        let (_, tile) = geometry(line) ?? (0, 0)
+        assert tile == 0
+    }
+}

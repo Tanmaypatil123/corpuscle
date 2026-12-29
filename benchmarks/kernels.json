@@ -1,0 +1,519 @@
+{
+ "RTX 3060": {
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "sm": 86,
+  "kernels": {
+   "mma_peak_f16": {
+    "target": "sm_86",
+    "us": 82003.96728515625,
+    "TFLOPs": 26.18755798158465
+   },
+   "mma_peak_bf16": {
+    "target": "sm_86",
+    "us": 81721.34399414062,
+    "TFLOPs": 26.278124453679734
+   },
+   "transpose": {
+    "target": "sm_86",
+    "cases": 6,
+    "large": "skipped: memory",
+    "size": "8192x8192",
+    "us": 1787.6991271972656,
+    "GB_s": 300.3139084381051
+   },
+   "transpose_views": {
+    "target": "sm_86",
+    "cases": 6,
+    "large": "skipped: memory",
+    "size": "8192x8192",
+    "us": 1891.9424057006836,
+    "GB_s": 283.7670482898073
+   },
+   "softmax": {
+    "target": "sm_86",
+    "cases": 5,
+    "relative_error": 7.347495406063941e-06
+   },
+   "gemm_fma": {
+    "target": "sm_86",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 2.7474794901778533e-07,
+    "size": "2048^3",
+    "us": 15232.818603515625,
+    "TFLOPs": 1.1278194555559804
+   },
+   "gemm_mma_f16": {
+    "target": "sm_86",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 41238.52844238281,
+    "TFLOPs": 26.662242065989417
+   },
+   "gemm_mma_bf16": {
+    "target": "sm_86",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 41218.25256347656,
+    "TFLOPs": 26.675357624216115
+   }
+  }
+ },
+ "T4": {
+  "requested": "T4",
+  "driver": "620.70.10, 1590 MHz",
+  "gpu": "Tesla T4",
+  "sm": 75,
+  "kernels": {
+   "transpose": {
+    "target": "sm_75",
+    "cases": 6,
+    "large": "skipped: memory",
+    "size": "8192x8192",
+    "us": 3021.61922454834,
+    "GB_s": 177.67656084470715
+   },
+   "transpose_views": {
+    "target": "sm_75",
+    "cases": 6,
+    "large": "skipped: memory",
+    "size": "8192x8192",
+    "us": 2999.2639541625977,
+    "GB_s": 179.00088828623814
+   },
+   "softmax": {
+    "target": "sm_75",
+    "cases": 5,
+    "relative_error": 7.347495406063941e-06
+   },
+   "gemm_fma": {
+    "target": "sm_75",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 2.7474794901778533e-07,
+    "size": "2048^3",
+    "us": 19783.95538330078,
+    "TFLOPs": 0.8683738338037885
+   }
+  },
+  "cublas": {
+   "torch": "2.16.0+cu132",
+   "f16": {
+    "us": 24962.918090820312,
+    "TFLOPs": 44.04579720110233
+   }
+  }
+ },
+ "L4": {
+  "requested": "L4",
+  "driver": "620.70.10, 2040 MHz",
+  "gpu": "NVIDIA L4",
+  "sm": 89,
+  "kernels": {
+   "mma_peak_f16": {
+    "target": "sm_89",
+    "us": 18379.776000976562,
+    "TFLOPs": 116.83948965895443
+   },
+   "mma_peak_bf16": {
+    "target": "sm_89",
+    "us": 18362.40005493164,
+    "TFLOPs": 116.95005236656111
+   },
+   "transpose": {
+    "target": "sm_89",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 2369.331169128418,
+    "GB_s": 226.59175677729058
+   },
+   "transpose_views": {
+    "target": "sm_89",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 2369.945526123047,
+    "GB_s": 226.53301777710388
+   },
+   "softmax": {
+    "target": "sm_89",
+    "cases": 5,
+    "relative_error": 7.347495406063941e-06
+   },
+   "gemm_fma": {
+    "target": "sm_89",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 2.7474794901778533e-07,
+    "size": "2048^3",
+    "us": 7936.000061035156,
+    "TFLOPs": 2.1648020478668055
+   },
+   "gemm_mma_f16": {
+    "target": "sm_89",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 13743.309020996094,
+    "TFLOPs": 80.0034130132882
+   },
+   "gemm_mma_bf16": {
+    "target": "sm_89",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 13855.949401855469,
+    "TFLOPs": 79.35303427340482
+   }
+  },
+  "cublas": {
+   "torch": "2.16.0+cu132",
+   "f16": {
+    "us": 12753.30581665039,
+    "TFLOPs": 86.21385259502722
+   },
+   "bf16": {
+    "us": 12870.655822753906,
+    "TFLOPs": 85.42778572574244
+   }
+  }
+ },
+ "A100": {
+  "requested": "A100",
+  "driver": "620.70.10, 1410 MHz",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "sm": 80,
+  "kernels": {
+   "mma_peak_f16": {
+    "target": "sm_80",
+    "us": 9456.640243530273,
+    "TFLOPs": 227.08737910054188
+   },
+   "mma_peak_bf16": {
+    "target": "sm_80",
+    "us": 8967.167854309082,
+    "TFLOPs": 239.48293183427455
+   },
+   "transpose": {
+    "target": "sm_80",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 665.1904106140137,
+    "GB_s": 807.0935831808422
+   },
+   "transpose_views": {
+    "target": "sm_80",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 556.6463947296143,
+    "GB_s": 964.4738869830999
+   },
+   "softmax": {
+    "target": "sm_80",
+    "cases": 5,
+    "relative_error": 7.347495406063941e-06
+   },
+   "gemm_fma": {
+    "target": "sm_80",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 2.7474794901778533e-07,
+    "size": "2048^3",
+    "us": 3638.886260986328,
+    "TFLOPs": 4.721188834119634
+   },
+   "gemm_mma_f16": {
+    "target": "sm_80",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 4060.7742309570312,
+    "TFLOPs": 270.764037900445
+   },
+   "gemm_mma_bf16": {
+    "target": "sm_80",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 4063.6417388916016,
+    "TFLOPs": 270.57297331430175
+   }
+  },
+  "cublas": {
+   "torch": "2.16.0+cu132",
+   "f16": {
+    "us": 4451.123046875,
+    "TFLOPs": 247.01892448197634
+   },
+   "bf16": {
+    "us": 3716.5054321289062,
+    "TFLOPs": 295.8455591833139
+   }
+  }
+ },
+ "H100": {
+  "requested": "H100",
+  "driver": "620.70.10, 1980 MHz",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "sm": 90,
+  "kernels": {
+   "mma_peak_f16": {
+    "target": "sm_90",
+    "us": 3455.615997314453,
+    "TFLOPs": 621.4474205666735
+   },
+   "mma_peak_bf16": {
+    "target": "sm_90",
+    "us": 3454.4320106506348,
+    "TFLOPs": 621.660418088682
+   },
+   "transpose": {
+    "target": "sm_90",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 302.0031929016113,
+    "GB_s": 1777.6994568892042
+   },
+   "transpose_views": {
+    "target": "sm_90",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 327.9423952102661,
+    "GB_s": 1637.0890736947129
+   },
+   "transpose16": {
+    "target": "sm_90",
+    "cases": 6
+   },
+   "softmax": {
+    "target": "sm_90",
+    "cases": 5,
+    "relative_error": 7.347495406063941e-06
+   },
+   "chain_wgmma_f16": {
+    "target": "sm_90a",
+    "cases": 7
+   },
+   "chain_wgmma_bf16": {
+    "target": "sm_90a",
+    "cases": 7
+   },
+   "gemm_fma": {
+    "target": "sm_90",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 2.7474794901778533e-07,
+    "size": "2048^3",
+    "us": 2107.4560165405273,
+    "TFLOPs": 8.151946730637556
+   },
+   "gemm_mma_f16": {
+    "target": "sm_90",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 2475.539207458496,
+    "TFLOPs": 444.15035902614926
+   },
+   "gemm_mma_bf16": {
+    "target": "sm_90",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 2512.384033203125,
+    "TFLOPs": 437.6367678050376
+   },
+   "gemm_wgmma_f16": {
+    "target": "sm_90a",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 1548.742389678955,
+    "TFLOPs": 709.9383571491977
+   },
+   "gemm_wgmma_bf16": {
+    "target": "sm_90a",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 1537.1071815490723,
+    "TFLOPs": 715.3122703310315
+   }
+  },
+  "cublas": {
+   "torch": "2.16.0+cu132",
+   "f16": {
+    "us": 1474.8671531677246,
+    "TFLOPs": 745.4987558808027
+   },
+   "bf16": {
+    "us": 1355.3024291992188,
+    "TFLOPs": 811.2666251366842
+   }
+  }
+ },
+ "B200": {
+  "requested": "B200",
+  "driver": "620.70.10, 1965 MHz",
+  "gpu": "NVIDIA B200",
+  "sm": 100,
+  "kernels": {
+   "mma_peak_f16": {
+    "target": "sm_100",
+    "us": 3938.33589553833,
+    "TFLOPs": 545.2769151643072
+   },
+   "mma_peak_bf16": {
+    "target": "sm_100",
+    "us": 3936.352014541626,
+    "TFLOPs": 545.5517291306242
+   },
+   "transpose": {
+    "target": "sm_100",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 269.37599182128906,
+    "GB_s": 1993.0169291262375
+   },
+   "transpose_views": {
+    "target": "sm_100",
+    "cases": 6,
+    "large": "pass",
+    "size": "8192x8192",
+    "us": 292.4736022949219,
+    "GB_s": 1835.621771631325
+   },
+   "transpose16": {
+    "target": "sm_100",
+    "cases": 6
+   },
+   "softmax": {
+    "target": "sm_100",
+    "cases": 5,
+    "relative_error": 7.347495406063941e-06
+   },
+   "chain_tcgen05_f16": {
+    "target": "sm_100a",
+    "cases": 7
+   },
+   "chain_tcgen05_bf16": {
+    "target": "sm_100a",
+    "cases": 7
+   },
+   "gemm_fma": {
+    "target": "sm_100",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 2.7474794901778533e-07,
+    "size": "2048^3",
+    "us": 1888.7744903564453,
+    "TFLOPs": 9.095775738033106
+   },
+   "gemm_mma_f16": {
+    "target": "sm_100",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 2298.3936309814453,
+    "TFLOPs": 478.3826464514234
+   },
+   "gemm_mma_bf16": {
+    "target": "sm_100",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 2297.7407455444336,
+    "TFLOPs": 478.51857521701317
+   },
+   "gemm_tcgen05_f16": {
+    "target": "sm_100a",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 586.0735893249512,
+    "TFLOPs": 1876.0641117482105
+   },
+   "gemm_tcgen05_bf16": {
+    "target": "sm_100a",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 586.0608100891113,
+    "TFLOPs": 1876.1050199019753
+   },
+   "gemm_tcgen05_pair_f16": {
+    "target": "sm_100a",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.00010358790825374601,
+    "size": "8192^3",
+    "us": 568.1280136108398,
+    "TFLOPs": 1935.3237323888607
+   },
+   "gemm_tcgen05_pair_bf16": {
+    "target": "sm_100a",
+    "cases": 13,
+    "large": "pass",
+    "wide": "pass",
+    "scaled_error": 0.0008116382705613014,
+    "size": "8192^3",
+    "us": 568.1087970733643,
+    "TFLOPs": 1935.3891955910192
+   }
+  },
+  "cublas": {
+   "torch": "2.16.0+cu132",
+   "f16": {
+    "us": 509.24158096313477,
+    "TFLOPs": 2159.1159655432702
+   },
+   "bf16": {
+    "us": 508.9151859283447,
+    "TFLOPs": 2160.500724242116
+   }
+  }
+ }
+}

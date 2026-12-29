@@ -1,0 +1,206 @@
+namespace hg.gpu
+
+// Math, warp communication and synchronization that kernels share across GPU generations.
+pub fn Kernel.real(mut k: Kernel, text: str) -> Val { k.op(.F32, "arith.constant $text : f32") }
+pub fn Kernel.fsub(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("subf", a, b) }
+pub fn Kernel.fmul(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("mulf", a, b) }
+pub fn Kernel.fdiv(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("divf", a, b) }
+// If one side is NaN, these return the other.
+pub fn Kernel.fmax(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("maxnumf", a, b) }
+pub fn Kernel.fmin(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("minnumf", a, b) }
+pub fn Kernel.or(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("ori", a, b) }
+pub fn Kernel.not(mut k: Kernel, a: Val) -> Val {
+    let yes = k.op(.I1, "arith.constant true")
+    k.xor(a, yes)
+}
+pub fn Kernel.le(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi sle, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+// Ordered compare, false when either side is NaN.
+pub fn Kernel.flt(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpf olt, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.to_float(mut k: Kernel, a: Val) -> Val { k.op(.F32, "arith.sitofp %v${a.id} : i32 to f32") }
+priv fn Kernel.intrinsic(mut k: Kernel, name: str, x: Val) -> Val {
+    k.op(.F32, "llvm.call_intrinsic \"llvm.nvvm.$name\"(%v${x.id}) : (f32) -> f32")
+}
+// Hardware approximations. exp2 is within about 2 ulp and rcp within 1. Both flush subnormals to zero.
+pub fn Kernel.exp2(mut k: Kernel, x: Val) -> Val { k.intrinsic("ex2.approx.ftz.f", x) }
+pub fn Kernel.log2(mut k: Kernel, x: Val) -> Val { k.intrinsic("lg2.approx.ftz.f", x) }
+pub fn Kernel.rcp(mut k: Kernel, x: Val) -> Val { k.intrinsic("rcp.approx.ftz.f", x) }
+
+// for i in lo..hi, by step.
+pub fn Kernel.loop(mut k: Kernel, lo: Val, hi: Val, step: u64, body: (mut Kernel, Val) -> ()) {
+    let by = k.int(step)
+    let i = Val { id: k.fresh(), ty: Ty.I32 }
+    k.line("scf.for %v${i.id} = %v${lo.id} to %v${hi.id} step %v${by.id} : i32 {")
+    body(mut k, i)
+    k.line("}")
+}
+
+// Warp communication. Every lane of the warp must reach these calls.
+priv fn Kernel.full_warp(mut k: Kernel) -> Val { k.op(.I32, "arith.constant -1 : i32") }
+@derive(Copy, Eq)
+pub enum Reduce { Add, Max, Min }
+pub fn Kernel.join(mut k: Kernel, how: Reduce, a: Val, b: Val) -> Val {
+    match how { .Add => k.fadd(a, b), .Max => k.fmax(a, b), .Min => k.fmin(a, b) }
+}
+// Reduce an f32 over each group of `lanes` neighbouring lanes. Every lane gets its group's result.
+pub fn Kernel.warp_reduce(mut k: Kernel, how: Reduce, x: Val, lanes: u64) -> Val
+    requires lanes >= 1 && lanes <= 32 && lanes & (lanes - 1) == 0 {
+    let all = k.full_warp()
+    let last = k.int(31)
+    let out = x
+    let hop = lanes / 2
+    while hop > 0 {
+        let far = k.int(hop)
+        let y = k.op(.F32, "nvvm.shfl.sync bfly %v${all.id}, %v${out.id}, %v${far.id}, %v${last.id} : f32 -> f32")
+        out = k.join(how, out, y)
+        hop /= 2
+    }
+    out
+}
+pub fn Kernel.warp_any(mut k: Kernel, x: Val) -> Val {
+    let all = k.full_warp()
+    k.op(.I1, "nvvm.vote.sync any %v${all.id}, %v${x.id} -> i1")
+}
+// Wait for a named barrier shared by `threads` threads, which must make up whole warps. Barrier 0 is the one barrier() uses.
+pub fn Kernel.barrier_of(mut k: Kernel, id: u64, threads: u64) requires id < 16 && threads % 32 == 0 {
+    let which = k.int(id)
+    let count = k.int(threads)
+    k.line("nvvm.barrier id = %v${which.id} number_of_threads = %v${count.id}")
+}
+
+// Hopper and later: store four 8x8 blocks of 16-bit values, the inverse of ldmatrix.
+pub fn Kernel.stmatrix(mut k: Kernel, p: Val, x: [Val; 4], transpose: bool) {
+    let layout = if transpose { "col" } else { "row" }
+    k.line("nvvm.stmatrix %v${p.id}, %v${x[0].id}, %v${x[1].id}, %v${x[2].id}, %v${x[3].id} {layout = #nvvm.mma_layout<$layout>, shape = #nvvm.ld_st_matrix_shape<m = 8, n = 8>, eltType = #nvvm.ld_st_matrix_elt_type<b16>} : !llvm.ptr<3>, i32, i32, i32, i32")
+}
+
+// A ring of stages between one producer and its consumers, for TMA. Each stage has a barrier that completes
+// when its data lands and one that completes when every consumer has let go of it.
+@derive(Copy)
+pub struct Pipe { bars: Val, stages: u64 }
+@derive(Copy)
+pub struct Stage { slot: Val, full: Val, empty: Val, parity: Val, lap: Val }
+pub fn Kernel.pipe(mut k: Kernel, stages: u64) -> Pipe requires stages >= 1 {
+    Pipe { bars: k.shared(stages * 16), stages }
+}
+// One thread runs this, then mbar_publish, before anyone uses the pipe. A stage is free after `consumers` releases.
+pub fn Pipe.init(p: Pipe, mut k: Kernel, consumers: u64) {
+    for s in 0..p.stages {
+        let slot = k.int(s)
+        let at = p.stage_of(mut k, slot, slot)
+        k.mbar_init(at.full, 1)
+        k.mbar_init(at.empty, consumers)
+    }
+}
+priv fn Pipe.stage_of(p: Pipe, mut k: Kernel, slot: Val, lap: Val) -> Stage {
+    let far = k.muli(slot, 2)
+    let full = k.offset(p.bars, far, .I64)
+    let one = k.int(1)
+    let empty = k.offset(full, one, .I64)
+    let parity = k.remi(lap, 2)
+    Stage { slot, full, empty, parity, lap }
+}
+// The stage that holds item t of the stream.
+pub fn Pipe.stage(p: Pipe, mut k: Kernel, t: Val) -> Stage {
+    let slot = k.remi(t, p.stages)
+    let lap = k.divi(t, p.stages)
+    p.stage_of(mut k, slot, lap)
+}
+// Producer: wait until the previous item in this stage is released.
+pub fn Stage.free(s: Stage, mut k: Kernel) {
+    let zero = k.int(0)
+    let reused = k.lt(zero, s.lap)
+    k.when(reused) { mut k =>
+        let one = k.int(1)
+        let before = k.sub(s.lap, one)
+        let parity = k.remi(before, 2)
+        k.mbar_wait(s.empty, parity)
+    }
+}
+// The same, then announce the bytes that will land.
+pub fn Stage.acquire(s: Stage, mut k: Kernel, bytes: u64) {
+    s.free(mut k)
+    k.mbar_expect(s.full, bytes)
+}
+// Consumer: wait for the data, and later let go of it.
+pub fn Stage.ready(s: Stage, mut k: Kernel) { k.mbar_wait(s.full, s.parity) }
+pub fn Stage.release(s: Stage, mut k: Kernel) { k.mbar_arrive(s.empty) }
+
+// Write a box from shared memory through a tensor map, which drops elements outside the tensor. The box starts
+// at coordinates given innermost first. Call tma_fence first in every thread that wrote the source.
+pub fn Kernel.tma_store(mut k: Kernel, map: Val, src: Val, at: [Val]) requires at.len() >= 1 && at.len() <= 5 {
+    let start = std.text.join(["%v${x.id}" for x in at], ", ")
+    let m = k.op(.Generic, "llvm.addrspacecast %v${map.id} : !llvm.ptr<1> to !llvm.ptr")
+    k.line("nvvm.cp.async.bulk.tensor.global.shared.cta %v${m.id}, %v${src.id}, box [$start] : !llvm.ptr, !llvm.ptr<3>")
+}
+// Make this thread's earlier shared-memory writes visible to the copy engine.
+pub fn Kernel.tma_fence(mut k: Kernel) { k.line("nvvm.fence.proxy {kind = #nvvm.proxy_kind<async.shared>, space = #nvvm.shared_space<cta>}") }
+// Wait until every store this thread issued is complete and the source can be reused.
+pub fn Kernel.tma_store_wait(mut k: Kernel) {
+    k.line("nvvm.cp.async.bulk.commit.group")
+    k.line("nvvm.cp.async.bulk.wait_group 0")
+}
+
+// Tensor-core inputs that never touch shared memory.
+// Hopper: C += A*B for a 64 x n x 16 step with A in registers. Each lane holds four words of A, laid out as for
+// mma(), and two accumulators of one 16-row, 16-column piece fill them: see mma_words. MLIR has no such op.
+pub fn Kernel.wgmma_reg(mut k: Kernel, ty: Ty, a: [Val], b: Val, c: [Reg]) requires a.len() == 4 && c.len() % 4 == 0 {
+    let kind = if ty == Ty.BF16 { "bf16" } else { "f16" }
+    let n = c.len()
+    let outs = std.text.join(["$$$i" for i in 0..n], ", ")
+    let words = std.text.join(["$$${n + i}" for i in 0..4u64], ", ")
+    let marks: Vec<str> = []
+    for _c in c { marks.push("=f") }
+    for _a in a { marks.push("r") }
+    marks.push("l")
+    for i in 0..n { marks.push("$i") }
+    let args: Vec<str> = []
+    let types: Vec<str> = []
+    for x in a { args.push("%v${x.id}"); types.push("i32") }
+    args.push("%v${b.id}")
+    types.push("i64")
+    for r in c { let v = k.get(r); args.push("%v${v.id}"); types.push("f32") }
+    let pack = "!llvm.struct<(${std.text.join(["f32" for _r in c], ", ")})>"
+    // The last operands keep C, leave A and B unscaled, and read B as N-major.
+    let text = "wgmma.mma_async.sync.aligned.m64n${n * 2}k16.f32.$kind.$kind {$outs}, {$words}, $$${n + 4}, 1, 1, 1, 1;"
+    let s = k.op(.F32, "llvm.inline_asm has_side_effects asm_dialect = att \"$text\", \"${std.text.join(marks, ",")}\" ${std.text.join(args, ", ")} : (${std.text.join(types, ", ")}) -> $pack")
+    for i in 0..n {
+        let v = k.op(.F32, "llvm.extractvalue %v${s.id}[$i] : $pack")
+        k.set(c[i], v)
+    }
+}
+// Turn eight accumulators, which cover a 16 x 16 piece of one product, into the A words of the next.
+pub fn Kernel.mma_words(mut k: Kernel, ty: Ty, x: [Val]) -> Vec<Val> requires x.len() == 8 {
+    // Accumulators go by columns 0-7 then 8-15, and rows 0-7 then 8-15 within them. So do the words.
+    let out: Vec<Val> = []
+    for i in 0..4u64 {
+        let lo = k.narrow(x[i * 2], ty)
+        let hi = k.narrow(x[i * 2 + 1], ty)
+        let two = k.pack(lo, hi)
+        out.push(k.bitcast(two, .I32))
+    }
+    out
+}
+
+// Which element of a product each accumulator holds. mma, wgmma and wgmma_reg all deal a warp 16-row pieces in
+// the same order: by 16 rows, then by 8 columns, then rows 0-7 and 8-15, then two neighbouring columns.
+@derive(Copy)
+pub struct Held { row: Val, col: Val, n8: u64 }
+// row and col locate the warp's first element, and n8 is its width in columns of 8.
+pub fn Kernel.held(mut k: Kernel, row: Val, col: Val, n8: u64) -> Held {
+    let tid = k.tid()
+    let lane = k.remi(tid, 32)
+    let r4 = k.divi(lane, 4)
+    let c4 = k.remi(lane, 4)
+    let c2 = k.muli(c4, 2)
+    Held { row: k.add(row, r4), col: k.add(col, c2), n8 }
+}
+// The row and column of accumulator i.
+pub fn Held.at(h: Held, mut k: Kernel, i: u64) -> (Val, Val) {
+    let row = k.addi(h.row, i / (4 * h.n8) * 16 + i % 4 / 2 * 8)
+    let col = k.addi(h.col, i / 4 % h.n8 * 8 + i % 2)
+    (row, col)
+}

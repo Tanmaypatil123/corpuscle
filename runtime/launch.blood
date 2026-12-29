@@ -1,0 +1,90 @@
+namespace hg_runtime
+
+@derive(Copy)
+struct Job { f: u64, grid: u32, block: u32, params: u64 }
+
+fn Job.enqueue(j: Job, count: u64) needs { Driver } fails { Problem } {
+    for _i in 0..count {
+        let status = Driver.launch(j.f, j.grid, 1, 1, j.block, 1, 1, 0, 0, j.params, 0)
+        if status != 0 { fail .Cuda { op: "launch", status } }
+    }
+}
+
+fn Job.measure(j: Job, n: u64, start: u64, end: u64)
+    needs { Driver, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    j.enqueue(32)?
+    check(Driver.sync(), "warmup")?
+    j.sample(n, start, end, 1)?
+    j.sample(n, start, end, 32)?
+}
+
+fn Job.sample(j: Job, n: u64, start: u64, end: u64, count: u64)
+    needs { Driver, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    for _trial in 0..20 {
+        // Empty queue at each boundary. No events inside the CPU timing window.
+        let t0 = Driver.clock()
+        j.enqueue(count)?
+        let t1 = Driver.clock()
+        check(Driver.sync(), "sync")?
+        let t2 = Driver.clock()
+
+        check(Driver.record(start, 0), "start")?
+        j.enqueue(count)?
+        check(Driver.record(end, 0), "end")?
+        check(Driver.wait(end), "wait")?
+        let ms: f32 = 0.0
+        check(Driver.elapsed(mut ms, start, end), "elapsed")?
+        std.sys.Stdio.write_out("sample $n $count ${t1-t0} ${t2-t0} $ms\n")?
+    }
+}
+
+fn run(f: u64, threads: u64, tile: u64)
+    needs { Driver, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let start: u64 = 0
+    let end: u64 = 0
+    check(Driver.event(mut start, 0), "create start")?
+    defer cleanup(Driver.destroy(start))
+    check(Driver.event(mut end, 0), "create end")?
+    defer cleanup(Driver.destroy(end))
+    let cap: u64 = 16777216 + tile
+    let bytes = cap * 4
+    let a: u64 = 0
+    let b: u64 = 0
+    let out: u64 = 0
+    check(Driver.alloc(mut a, bytes), "alloc a")?
+    defer cleanup(Driver.free(a))
+    check(Driver.alloc(mut b, bytes), "alloc b")?
+    defer cleanup(Driver.free(b))
+    check(Driver.alloc(mut out, bytes), "alloc out")?
+    defer cleanup(Driver.free(out))
+    let x = Vec.filled<f32>(cap, 0.0)
+    let y = Vec.filled<f32>(cap, 0.0)
+    let result = Vec.filled<f32>(cap, 0.0)
+    for i in 0..cap {
+        x[i] = (i % 251).to_f32() * 0.5
+        y[i] = (i % 127).to_f32() - 64.0
+    }
+    check(Driver.upload(a, x, bytes), "upload a")?
+    check(Driver.upload(b, y, bytes), "upload b")?
+    std.sys.Stdio.write_out("frequency ${Driver.frequency()}\n")?
+    for n in [0u64, 1, tile - 1, tile, tile + 1, 123457, 1048576, 4194304, 16777216] {
+        let args = Driver.params(a, b, out, n.to_i32())
+        if args == 0 { fail .Invalid }
+        defer Driver.drop_params(args)
+        let job = Job { f, grid: ((n + tile - 1) / tile).to_u32(), block: threads.to_u32(), params: args }
+        // 0x7fc00000 is a quiet NaN. All valid results are finite.
+        check(Driver.fill(out, 2143289344, n + tile), "fill")?
+        if n > 0 { job.enqueue(1)? }
+        check(Driver.download(mut result, out, (n + tile) * 4), "download")?
+        for i in 0..n {
+            if result[i] != x[i] + y[i] { fail .Wrong { n, index: i } }
+        }
+        for i in n..(n + tile) {
+            if result[i] == result[i] { fail .Wrong { n, index: i } }
+        }
+        std.sys.Stdio.write_out("pass $n\n")?
+        if n == tile || n == 1048576 || n == 16777216 {
+            job.measure(n, start, end)?
+        }
+    }
+}
