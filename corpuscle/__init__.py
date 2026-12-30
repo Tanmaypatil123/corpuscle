@@ -11,3 +11,6 @@ def available():
         name, target = path.stem.rsplit(".", 1)
         out.setdefault(name, []).append(target)
     return out
+
+
+from .api import Device, Matrix, UnsupportedGPU  # noqa: E402  api needs KERNELS.

@@ -8,16 +8,20 @@ TFLOP/s for BF16 8192³ products, FP32 2048³ for `gemm_fma`, and GB/s read plus
 
 | GPU | transpose GB/s | gemm_fma | gemm_mma | wgmma or paired tcgen05 | cuBLAS | Share of cuBLAS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| RTX 3060 | 300 | 1.13 | 27 | — | — | — |
-| Tesla T4 | 178 | 0.87 | — | — | — | — |
-| L4 | 227 | 2.16 | 79 | — | 85 | 93% |
-| A100-SXM4-40GB | 807 | 4.72 | 271 | — | 296 | 91% |
-| H100 80GB HBM3 | 1,778 | 8.15 | 438 | 715 | 811 | 88% |
-| B200 | 1,993 | 9.10 | 479 | 1,935 | 2,161 | 90% |
+| RTX 3060 | 294 | 7.6 | 26 | — | — | — |
+| Tesla T4 | 166 | 5.5 | — | — | — | — |
+| L4 | 227 | 13.5 | 81 | — | 87 | 93% |
+| A100-SXM4-40GB | 967 | 16.2 | 269 | — | 294 | 91% |
+| H100 80GB HBM3 | 1,767 | 40 | 435 | 832 | 902 | 92% |
+| B200 | 1,994 | 40 | 469 | 1,941 | 2,159 | 90% |
 
 - Each number is the median of 15 CUDA-event batches of 5 launches from one run. Modal can serve an H200 for an `H100` request, so check the recorded GPU name.
+- `gemm_fma` used to hold one accumulator per thread and reached 1.1 TFLOP/s on the RTX 3060, 0.87 on T4, 2.2 on L4, 4.7 on A100, 8.2 on H100 and 9.1 on B200. Giving each thread 8 × 8 accumulators in a 64 × 128 tile, with double-buffered copies, made it 3 to 7 times faster. Tiles of 128 × 128, 128 × 64 and 64 × 64 were slower on the RTX 3060.
+- `gemm_wgmma` keeps one tile's multiplies in flight while it sets up the next, and launches in strips two tiles wide instead of four. In one H100 container that raised BF16 from 705 to 824 TFLOP/s.
+- cuBLAS varied more between H100 containers than Corpuscle did: 793 to 902 TFLOP/s for BF16, against 824 to 847. The table shows the least favourable of those runs.
+- Timed inputs are zeros. With normally distributed inputs on an H100, `gemm_wgmma_bf16` measured 680 and 702 TFLOP/s and cuBLAS 678.
 - Launching blocks in strips four tiles wide, so that neighbours share tiles in L2, raised Hopper from 442 to 648 TFLOP/s in one container. It made no difference on A100.
-- On the B200 the paired kernel measured 1,935 TFLOP/s and the single-block one 1,876.
+- On the B200 the paired kernel measured 1,941 TFLOP/s and the single-block one 1,880.
 - Storing results in 16-byte words instead of 4-byte pairs mattered most for shallow products, as the table below shows. `gemm_mma` and `gemm_wgmma` first gather each block's tile in shared memory.
 - Each GEMM passes 13 correctness cases. Integer products and rounding are compared bit for bit, with NaN-padded inputs and guarded outputs. They include k = 0, k = 8193, partial tiles, and aligned and unaligned output rows. Separate checks cover offsets and row strides past 2³¹ elements. The matching transpose check needs 17 GB and is skipped on the T4 and RTX 3060.
 
@@ -42,13 +46,25 @@ Time saved by wide stores on 8192 × 8192 FP16 results, with old and new kernels
 | H100 `gemm_wgmma` | 76% | 55% | 27% | 9% |
 | B200 `gemm_mma` | 60% | 31% | 11% | 3% |
 
+## FP8 matrix multiplication
+
+E4M3 inputs, FP32 accumulation and a BF16 result, for an 8192³ product of zeros, in TFLOP/s.
+
+| Kernel | H100 | B200 |
+| --- | ---: | ---: |
+| `gemm_wgmma_fp8` | 1,647 | — |
+| `gemm_tcgen05_fp8` | — | 3,349 |
+| `gemm_tcgen05_pair_fp8` | — | 3,444 |
+
+Each passes 16 correctness cases, including ties at the BF16 rounding, plus offsets and pitches past 2³¹. b is passed transposed, because `wgmma` reads both FP8 operands along k. There is no comparison with a vendor library.
+
 ## INT8 matrix multiplication
 
 `gemm_mma_i8` multiplies signed 8-bit matrices into exact 32-bit integers. Figures are in 10¹² operations per second for an 8192³ product with random full-range inputs.
 
 | RTX 3060 | L4 | A100 | H100 | B200 |
 | ---: | ---: | ---: | ---: | ---: |
-| 84 | 101 | 460 | 756 | 851 |
+| 81 | 112 | 435 | 753 | 852 |
 
 All 14 cases match NumPy bit for bit on each GPU, including -128 inputs, k = 0, and a partial sum that overflows and comes back. Only the RTX 3060 plan was tuned, over 63 variants. The others use the plan of the 16-bit GEMM. There is no comparison with a vendor library.
 
@@ -66,6 +82,7 @@ TFLOP/s for the BF16 forward pass with head dimension 128, counting 4·heads·le
 | 8 × 32,768 | causal | 1,156 | 1,425 | 345 | 81% |
 
 - Run it with `python benchmarks/fa4_compare.py`. On these inputs the two FA4 kernels' outputs differed by at most 0.0039.
+- Four changes to the kernel were tried and left out: four independent maxima, simpler accumulate predicates, one barrier fewer per tile, and causal blocks spread over heads. Gains of 1 to 7% in one container did not repeat in the next.
 - Compare the long sequences. At 32 × 2,048 a launch takes about 70 µs and the authors' kernel measured 775 to 1,140 TFLOP/s in different runs. Their timing includes the Python call that launches it.
 - Both element types pass 20 cases against a float64 reference: partial tiles, no keys, different query and key lengths, rows whose maximum keeps rising or falling, and causal masks.
 - What helped most: issuing multiplies from one elected lane of a warp, which removed a compiler-generated loop around each multiply, and starting the scores for tile t + 2 as soon as tile t's were copied out of tensor memory.
