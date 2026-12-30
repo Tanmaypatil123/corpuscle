@@ -1,4 +1,4 @@
-namespace cor
+namespace corpuscle
 
 // Compact thread-major layout. Adjacent threads access adjacent f32s.
 @derive(Copy)

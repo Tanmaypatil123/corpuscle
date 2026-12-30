@@ -1,50 +1,50 @@
-namespace cor.tensor
+namespace corpuscle.tensor
 
 // A view carries the identity tensor along with the address. Each projection
 // has its own strides but undergoes the same divisions and slices.
-priv struct Axis { layout: cor.layout.Layout, base: cor.gpu.Val }
+priv struct Axis { layout: corpuscle.layout.Layout, base: corpuscle.gpu.Val }
 pub struct View {
-    ptr: cor.gpu.Val, ty: cor.gpu.Ty, swizzle: cor.layout.Swizzle,
-    offset: Axis, coords: Vec<Axis>, pitch: Option<cor.gpu.Val>,
+    ptr: corpuscle.gpu.Val, ty: corpuscle.gpu.Ty, swizzle: corpuscle.layout.Swizzle,
+    offset: Axis, coords: Vec<Axis>, pitch: Option<corpuscle.gpu.Val>,
 }
 
 // For a pitched matrix this is the static part only. Use index for the complete offset.
-pub fn View.layout(v: View) -> cor.layout.Layout { v.offset.layout.clone() }
+pub fn View.layout(v: View) -> corpuscle.layout.Layout { v.offset.layout.clone() }
 
 // Keep the stride of singleton modes. A rounded-up tile can still step
 // past a singleton, and the predicate must see that coordinate.
-priv fn basis(s: cor.layout.IntTuple, mut step: u64) -> cor.layout.IntTuple {
+priv fn basis(s: corpuscle.layout.IntTuple, mut step: u64) -> corpuscle.layout.IntTuple {
     match s {
         .Int(n) => {
             let d = step
             step *= n
-            cor.layout.int(d)
+            corpuscle.layout.int(d)
         },
-        .Tuple(xs) => cor.layout.tup([basis(x, mut step) for x in xs]),
+        .Tuple(xs) => corpuscle.layout.tup([basis(x, mut step) for x in xs]),
     }
 }
 
-priv fn identity(l: cor.layout.Layout) -> Vec<cor.layout.Layout> fails { cor.layout.LayoutError } {
+priv fn identity(l: corpuscle.layout.Layout) -> Vec<corpuscle.layout.Layout> fails { corpuscle.layout.LayoutError } {
     let _ = l.size()?
     let _ = l.cosize()?
-    let axes: Vec<cor.layout.Layout> = []
+    let axes: Vec<corpuscle.layout.Layout> = []
     for i in 0..l.rank() {
-        let ds: Vec<cor.layout.IntTuple> = []
+        let ds: Vec<corpuscle.layout.IntTuple> = []
         for j in 0..l.rank() {
             let mode = l.shape.mode(j)?
             let step = if i == j { 1u64 } else { 0 }
             ds.push(basis(mode, mut step))
         }
-        let stride = if l.shape is .Int(_) { cor.layout.int(1) } else { cor.layout.tup(move ds) }
-        axes.push(cor.layout.make(l.shape, stride)?)
+        let stride = if l.shape is .Int(_) { corpuscle.layout.int(1) } else { corpuscle.layout.tup(move ds) }
+        axes.push(corpuscle.layout.make(l.shape, stride)?)
     }
     axes
 }
 
-pub fn make_tensor(mut k: cor.gpu.Kernel, ptr: cor.gpu.Val, ty: cor.gpu.Ty, l: cor.layout.Layout,
-                   swizzle: cor.layout.Swizzle) -> View fails { cor.layout.LayoutError } {
+pub fn make_tensor(mut k: corpuscle.gpu.Kernel, ptr: corpuscle.gpu.Val, ty: corpuscle.gpu.Ty, l: corpuscle.layout.Layout,
+                   swizzle: corpuscle.layout.Swizzle) -> View fails { corpuscle.layout.LayoutError } {
     let zero = k.int(0)
-    let base = if ptr.ty == cor.gpu.Ty.Global { k.long(zero) } else { zero }
+    let base = if ptr.ty == corpuscle.gpu.Ty.Global { k.long(zero) } else { zero }
     let axes = identity(l)?
     View { ptr, ty, swizzle, offset: Axis { layout: l.clone(), base }, pitch: .None,
            coords: [Axis { layout: a.clone(), base: zero } for a in axes] }
@@ -52,10 +52,10 @@ pub fn make_tensor(mut k: cor.gpu.Kernel, ptr: cor.gpu.Val, ty: cor.gpu.Ty, l: c
 
 // Factor the row stride out of the static layout. Multiplying the original
 // row by pitch once works even when division splits it into several modes.
-pub fn matrix(mut k: cor.gpu.Kernel, ptr: cor.gpu.Val, ty: cor.gpu.Ty, rows: u64, cols: u64,
-              pitch: cor.gpu.Val) -> View fails { cor.layout.LayoutError } {
-    let l = cor.layout.make(cor.layout.ints([rows, cols]), cor.layout.ints([0, 1]))?
-    let v = make_tensor(mut k, ptr, ty, l, cor.gpu.PLAIN)?
+pub fn matrix(mut k: corpuscle.gpu.Kernel, ptr: corpuscle.gpu.Val, ty: corpuscle.gpu.Ty, rows: u64, cols: u64,
+              pitch: corpuscle.gpu.Val) -> View fails { corpuscle.layout.LayoutError } {
+    let l = corpuscle.layout.make(corpuscle.layout.ints([rows, cols]), corpuscle.layout.ints([0, 1]))?
+    let v = make_tensor(mut k, ptr, ty, l, corpuscle.gpu.PLAIN)?
     v.pitch = .Some(pitch)
     v
 }
@@ -64,11 +64,11 @@ pub fn matrix(mut k: cor.gpu.Kernel, ptr: cor.gpu.Val, ty: cor.gpu.Ty, rows: u64
 // last digit unbounded, as in Layout.at.
 @derive(Copy)
 priv struct Digit { input: u64, divisor: u64, modulus: u64, stride: u64 }
-priv struct Cut { kept: cor.layout.Layout, digits: Vec<Digit> }
+priv struct Cut { kept: corpuscle.layout.Layout, digits: Vec<Digit> }
 
-priv fn cut(l: cor.layout.Layout, fixed: [bool]) -> Cut fails { cor.layout.LayoutError } {
+priv fn cut(l: corpuscle.layout.Layout, fixed: [bool]) -> Cut fails { corpuscle.layout.LayoutError } {
     if fixed.len() != l.rank() { fail .BadCoordinate }
-    let cs: Vec<cor.layout.SliceCoord> = []
+    let cs: Vec<corpuscle.layout.SliceCoord> = []
     let digits: Vec<Digit> = []
     let input = 0u64
     for i in 0..fixed.len() {
@@ -87,17 +87,17 @@ priv fn cut(l: cor.layout.Layout, fixed: [bool]) -> Cut fails { cor.layout.Layou
         }
         input += 1
     }
-    let c = if l.shape is .Int(_) { cs[0].clone() } else { cor.layout.SliceCoord.Tuple(move cs) }
-    let pair = cor.layout.slice(l, c)?
+    let c = if l.shape is .Int(_) { cs[0].clone() } else { corpuscle.layout.SliceCoord.Tuple(move cs) }
+    let pair = corpuscle.layout.slice(l, c)?
     Cut { kept: move pair.0, digits: move digits }
 }
 
-priv fn widen(mut k: cor.gpu.Kernel, x: cor.gpu.Val, wide: bool) -> cor.gpu.Val {
+priv fn widen(mut k: corpuscle.gpu.Kernel, x: corpuscle.gpu.Val, wide: bool) -> corpuscle.gpu.Val {
     if wide { k.long(x) } else { x }
 }
 
-priv fn apply(mut k: cor.gpu.Kernel, base: cor.gpu.Val, digits: [Digit], inputs: [cor.gpu.Val]) -> cor.gpu.Val {
-    let wide = base.ty == cor.gpu.Ty.I64
+priv fn apply(mut k: corpuscle.gpu.Kernel, base: corpuscle.gpu.Val, digits: [Digit], inputs: [corpuscle.gpu.Val]) -> corpuscle.gpu.Val {
+    let wide = base.ty == corpuscle.gpu.Ty.I64
     let sum = base
     for d in digits {
         let x = inputs[d.input]
@@ -113,12 +113,12 @@ priv fn apply(mut k: cor.gpu.Kernel, base: cor.gpu.Val, digits: [Digit], inputs:
     sum
 }
 
-priv fn constant(mut k: cor.gpu.Kernel, n: u64, wide: bool) -> cor.gpu.Val {
+priv fn constant(mut k: corpuscle.gpu.Kernel, n: u64, wide: bool) -> corpuscle.gpu.Val {
     if wide { k.op(.I64, "arith.constant $n : i64") } else { k.int(n) }
 }
 
-priv fn project(mut k: cor.gpu.Kernel, v: View, inputs: [cor.gpu.Val],
-                plan: cor.layout.Layout -> Cut fails E) -> View fails E {
+priv fn project(mut k: corpuscle.gpu.Kernel, v: View, inputs: [corpuscle.gpu.Val],
+                plan: corpuscle.layout.Layout -> Cut fails E) -> View fails E {
     let out = v.clone()
     let c = plan(v.offset.layout)?
     out.offset = Axis { layout: move c.kept, base: apply(mut k, v.offset.base, c.digits, inputs) }
@@ -131,38 +131,38 @@ priv fn project(mut k: cor.gpu.Kernel, v: View, inputs: [cor.gpu.Val],
 }
 
 @derive(Copy)
-pub enum Coord { Keep, Fixed { value: cor.gpu.Val } }
+pub enum Coord { Keep, Fixed { value: corpuscle.gpu.Val } }
 
-pub fn slice(mut k: cor.gpu.Kernel, v: View, coord: [Coord]) -> View fails { cor.layout.LayoutError } {
+pub fn slice(mut k: corpuscle.gpu.Kernel, v: View, coord: [Coord]) -> View fails { corpuscle.layout.LayoutError } {
     let fixed = [c is .Fixed(_) for c in coord]
-    let inputs: Vec<cor.gpu.Val> = []
+    let inputs: Vec<corpuscle.gpu.Val> = []
     for c in coord { if c is .Fixed(x) { inputs.push(x) } }
     project(mut k, v, inputs) { l => cut(l, fixed)? }?
 }
 
-pub fn zipped_divide<T: cor.layout.Tiler>(v: View, tiler: T) -> View fails { cor.layout.LayoutError } {
+pub fn zipped_divide<T: corpuscle.layout.Tiler>(v: View, tiler: T) -> View fails { corpuscle.layout.LayoutError } {
     let out = v.clone()
-    out.offset.layout = cor.layout.zipped_divide(v.offset.layout, tiler)?
-    for a in mut out.coords { a.layout = cor.layout.zipped_divide(a.layout, tiler)? }
+    out.offset.layout = corpuscle.layout.zipped_divide(v.offset.layout, tiler)?
+    for a in mut out.coords { a.layout = corpuscle.layout.zipped_divide(a.layout, tiler)? }
     out
 }
 
-priv fn tile_cut(l: cor.layout.Layout, ts: [cor.layout.Layout]) -> Cut fails { cor.layout.LayoutError } {
-    let divided = cor.layout.tiled_divide(l, ts)?
+priv fn tile_cut(l: corpuscle.layout.Layout, ts: [corpuscle.layout.Layout]) -> Cut fails { corpuscle.layout.LayoutError } {
+    let divided = corpuscle.layout.tiled_divide(l, ts)?
     cut(divided, [i != 0 for i in 0..divided.rank()])?
 }
 
-pub fn local_tile(mut k: cor.gpu.Kernel, v: View, tiler: [cor.layout.Layout],
-                  block: [cor.gpu.Val]) -> View fails { cor.layout.LayoutError } {
+pub fn local_tile(mut k: corpuscle.gpu.Kernel, v: View, tiler: [corpuscle.layout.Layout],
+                  block: [corpuscle.gpu.Val]) -> View fails { corpuscle.layout.LayoutError } {
     if block.len() != v.offset.layout.rank() { fail .BadCoordinate }
     project(mut k, v, block) { l => tile_cut(l, tiler)? }?
 }
 
 // Thread strides encode coordinate -> tid. Invert a compact permutation,
 // allowing the leaves within a mode to be interleaved with other modes.
-priv fn thread_digits(threads: cor.layout.Layout) -> Vec<Vec<Digit>> fails { cor.layout.LayoutError } {
+priv fn thread_digits(threads: corpuscle.layout.Layout) -> Vec<Vec<Digit>> fails { corpuscle.layout.LayoutError } {
     let size = threads.size()?
-    if cor.layout.right_inverse(threads)?.size()? != size { fail .NotInjective }
+    if corpuscle.layout.right_inverse(threads)?.size()? != size { fail .NotInjective }
     let result: Vec<Vec<Digit>> = []
     for i in 0..threads.rank() {
         let mode = threads.mode(i)?
@@ -182,42 +182,42 @@ priv fn thread_digits(threads: cor.layout.Layout) -> Vec<Vec<Digit>> fails { cor
     result
 }
 
-priv fn thread_tiler(threads: cor.layout.Layout) -> Vec<cor.layout.Layout> fails { cor.layout.LayoutError } {
-    let ts: Vec<cor.layout.Layout> = []
-    for i in 0..threads.rank() { ts.push(cor.layout.col_major(cor.layout.int(threads.mode(i)?.size()?))?) }
+priv fn thread_tiler(threads: corpuscle.layout.Layout) -> Vec<corpuscle.layout.Layout> fails { corpuscle.layout.LayoutError } {
+    let ts: Vec<corpuscle.layout.Layout> = []
+    for i in 0..threads.rank() { ts.push(corpuscle.layout.col_major(corpuscle.layout.int(threads.mode(i)?.size()?))?) }
     ts
 }
 
-priv fn partition_cut(l: cor.layout.Layout, ts: [cor.layout.Layout]) -> Cut fails { cor.layout.LayoutError } {
-    let divided = cor.layout.flat_divide(l, ts)?
+priv fn partition_cut(l: corpuscle.layout.Layout, ts: [corpuscle.layout.Layout]) -> Cut fails { corpuscle.layout.LayoutError } {
+    let divided = corpuscle.layout.flat_divide(l, ts)?
     cut(divided, [i < ts.len() for i in 0..divided.rank()])?
 }
 
-pub fn local_partition(mut k: cor.gpu.Kernel, v: View, threads: cor.layout.Layout,
-                       tid: cor.gpu.Val) -> View fails { cor.layout.LayoutError } {
+pub fn local_partition(mut k: corpuscle.gpu.Kernel, v: View, threads: corpuscle.layout.Layout,
+                       tid: corpuscle.gpu.Val) -> View fails { corpuscle.layout.LayoutError } {
     let ts = thread_tiler(threads)?
     let zero = k.int(0)
     let xs = [apply(mut k, zero, ds, [tid]) for ds in thread_digits(threads)?]
     project(mut k, v, xs) { l => partition_cut(l, ts)? }?
 }
 
-priv fn value(mut k: cor.gpu.Kernel, a: Axis, i: u64) -> cor.gpu.Val fails { cor.layout.LayoutError } {
+priv fn value(mut k: corpuscle.gpu.Kernel, a: Axis, i: u64) -> corpuscle.gpu.Val fails { corpuscle.layout.LayoutError } {
     let delta = a.layout.at(i)?
     if delta == 0 { return a.base }
-    let x = constant(mut k, delta, a.base.ty == cor.gpu.Ty.I64)
+    let x = constant(mut k, delta, a.base.ty == corpuscle.gpu.Ty.I64)
     k.add(a.base, x)
 }
 
-pub fn View.coord(v: View, mut k: cor.gpu.Kernel, i: u64) -> Vec<cor.gpu.Val> fails { cor.layout.LayoutError } {
-    let xs: Vec<cor.gpu.Val> = []
+pub fn View.coord(v: View, mut k: corpuscle.gpu.Kernel, i: u64) -> Vec<corpuscle.gpu.Val> fails { corpuscle.layout.LayoutError } {
+    let xs: Vec<corpuscle.gpu.Val> = []
     for a in v.coords { xs.push(value(mut k, a, i)?) }
     xs
 }
 
 // Kernel.index swizzles its dot product. Here the unswizzled base is
 // already part of the sum, so swizzle the complete element offset once.
-priv fn swizzle(mut k: cor.gpu.Kernel, x: cor.gpu.Val, s: cor.layout.Swizzle) -> cor.gpu.Val {
-    let wide = x.ty == cor.gpu.Ty.I64
+priv fn swizzle(mut k: corpuscle.gpu.Kernel, x: corpuscle.gpu.Val, s: corpuscle.layout.Swizzle) -> corpuscle.gpu.Val {
+    let wide = x.ty == corpuscle.gpu.Ty.I64
     let width = if wide { 64u64 } else { 32 }
     if s.bits == 0 || s.base >= width || s.shift >= width - s.base { return x }
     let from = constant(mut k, s.base + s.shift, wide)
@@ -229,10 +229,10 @@ priv fn swizzle(mut k: cor.gpu.Kernel, x: cor.gpu.Val, s: cor.layout.Swizzle) ->
     k.xor(x, moved)
 }
 
-pub fn View.index(v: View, mut k: cor.gpu.Kernel, i: u64) -> cor.gpu.Val fails { cor.layout.LayoutError } {
+pub fn View.index(v: View, mut k: corpuscle.gpu.Kernel, i: u64) -> corpuscle.gpu.Val fails { corpuscle.layout.LayoutError } {
     let off = value(mut k, v.offset, i)?
     if v.pitch is .Some(pitch) {
-        let wide = off.ty == cor.gpu.Ty.I64
+        let wide = off.ty == corpuscle.gpu.Ty.I64
         let row = value(mut k, v.coords[0], i)?
         let r = widen(mut k, row, wide)
         let d = widen(mut k, pitch, wide)
@@ -242,59 +242,59 @@ pub fn View.index(v: View, mut k: cor.gpu.Kernel, i: u64) -> cor.gpu.Val fails {
     swizzle(mut k, off, v.swizzle)
 }
 
-pub struct Fragment { layout: cor.layout.Layout, ty: cor.gpu.Ty, regs: Vec<cor.gpu.Reg> }
+pub struct Fragment { layout: corpuscle.layout.Layout, ty: corpuscle.gpu.Ty, regs: Vec<corpuscle.gpu.Reg> }
 
-pub fn make_like(mut k: cor.gpu.Kernel, v: View) -> Fragment fails { cor.layout.LayoutError } {
-    let layout = cor.layout.col_major(v.offset.layout.shape)?
+pub fn make_like(mut k: corpuscle.gpu.Kernel, v: View) -> Fragment fails { corpuscle.layout.LayoutError } {
+    let layout = corpuscle.layout.col_major(v.offset.layout.shape)?
     let zero = k.op(v.ty, "llvm.mlir.zero : ${v.ty.mlir()}")
-    let regs: Vec<cor.gpu.Reg> = []
+    let regs: Vec<corpuscle.gpu.Reg> = []
     for _i in 0..layout.size()? { regs.push(k.reg(zero)) }
     Fragment { layout: move layout, ty: v.ty, regs: move regs }
 }
 
-pub fn Fragment.get(f: Fragment, mut k: cor.gpu.Kernel, i: u64) -> cor.gpu.Val { k.get(f.regs[i]) }
-pub fn Fragment.set(f: Fragment, mut k: cor.gpu.Kernel, i: u64, x: cor.gpu.Val) requires x.ty == f.ty {
+pub fn Fragment.get(f: Fragment, mut k: corpuscle.gpu.Kernel, i: u64) -> corpuscle.gpu.Val { k.get(f.regs[i]) }
+pub fn Fragment.set(f: Fragment, mut k: corpuscle.gpu.Kernel, i: u64, x: corpuscle.gpu.Val) requires x.ty == f.ty {
     k.set(f.regs[i], x)
 }
-pub fn Fragment.get_coord(f: Fragment, mut k: cor.gpu.Kernel, c: cor.layout.IntTuple) -> cor.gpu.Val fails { cor.layout.LayoutError } {
+pub fn Fragment.get_coord(f: Fragment, mut k: corpuscle.gpu.Kernel, c: corpuscle.layout.IntTuple) -> corpuscle.gpu.Val fails { corpuscle.layout.LayoutError } {
     f.get(mut k, f.layout.at_coord(c)?)
 }
-pub fn Fragment.set_coord(f: Fragment, mut k: cor.gpu.Kernel, c: cor.layout.IntTuple, x: cor.gpu.Val) fails { cor.layout.LayoutError } {
+pub fn Fragment.set_coord(f: Fragment, mut k: corpuscle.gpu.Kernel, c: corpuscle.layout.IntTuple, x: corpuscle.gpu.Val) fails { corpuscle.layout.LayoutError } {
     f.set(mut k, f.layout.at_coord(c)?, x)
 }
 
 pub trait Tensor {
-    fn count(t: Self) -> u64 fails { cor.layout.LayoutError }
-    fn element(t: Self) -> cor.gpu.Ty
-    fn read(t: Self, mut k: cor.gpu.Kernel, i: u64) -> cor.gpu.Val fails { cor.layout.LayoutError }
-    fn write(t: Self, mut k: cor.gpu.Kernel, i: u64, x: cor.gpu.Val) fails { cor.layout.LayoutError }
+    fn count(t: Self) -> u64 fails { corpuscle.layout.LayoutError }
+    fn element(t: Self) -> corpuscle.gpu.Ty
+    fn read(t: Self, mut k: corpuscle.gpu.Kernel, i: u64) -> corpuscle.gpu.Val fails { corpuscle.layout.LayoutError }
+    fn write(t: Self, mut k: corpuscle.gpu.Kernel, i: u64, x: corpuscle.gpu.Val) fails { corpuscle.layout.LayoutError }
 }
 
 impl Tensor for Fragment {
-    fn count(f: Fragment) -> u64 fails { cor.layout.LayoutError } { f.regs.len() }
-    fn element(f: Fragment) -> cor.gpu.Ty { f.ty }
-    fn read(f: Fragment, mut k: cor.gpu.Kernel, i: u64) -> cor.gpu.Val fails { cor.layout.LayoutError } { f.get(mut k, i) }
-    fn write(f: Fragment, mut k: cor.gpu.Kernel, i: u64, x: cor.gpu.Val) fails { cor.layout.LayoutError } { f.set(mut k, i, x) }
+    fn count(f: Fragment) -> u64 fails { corpuscle.layout.LayoutError } { f.regs.len() }
+    fn element(f: Fragment) -> corpuscle.gpu.Ty { f.ty }
+    fn read(f: Fragment, mut k: corpuscle.gpu.Kernel, i: u64) -> corpuscle.gpu.Val fails { corpuscle.layout.LayoutError } { f.get(mut k, i) }
+    fn write(f: Fragment, mut k: corpuscle.gpu.Kernel, i: u64, x: corpuscle.gpu.Val) fails { corpuscle.layout.LayoutError } { f.set(mut k, i, x) }
 }
 
 impl Tensor for View {
-    fn count(v: View) -> u64 fails { cor.layout.LayoutError } { v.offset.layout.size()? }
-    fn element(v: View) -> cor.gpu.Ty { v.ty }
-    fn read(v: View, mut k: cor.gpu.Kernel, i: u64) -> cor.gpu.Val fails { cor.layout.LayoutError } {
+    fn count(v: View) -> u64 fails { corpuscle.layout.LayoutError } { v.offset.layout.size()? }
+    fn element(v: View) -> corpuscle.gpu.Ty { v.ty }
+    fn read(v: View, mut k: corpuscle.gpu.Kernel, i: u64) -> corpuscle.gpu.Val fails { corpuscle.layout.LayoutError } {
         let off = v.index(mut k, i)?
         let ptr = k.offset(v.ptr, off, v.ty)
         k.load(ptr, v.ty)
     }
-    fn write(v: View, mut k: cor.gpu.Kernel, i: u64, x: cor.gpu.Val) fails { cor.layout.LayoutError } {
+    fn write(v: View, mut k: corpuscle.gpu.Kernel, i: u64, x: corpuscle.gpu.Val) fails { corpuscle.layout.LayoutError } {
         let off = v.index(mut k, i)?
         let ptr = k.offset(v.ptr, off, v.ty)
         k.store(ptr, x)
     }
 }
 
-pub fn predicates(mut k: cor.gpu.Kernel, v: View, extents: [cor.gpu.Val]) -> Vec<cor.gpu.Val> fails { cor.layout.LayoutError } {
+pub fn predicates(mut k: corpuscle.gpu.Kernel, v: View, extents: [corpuscle.gpu.Val]) -> Vec<corpuscle.gpu.Val> fails { corpuscle.layout.LayoutError } {
     if extents.len() != v.coords.len() { fail .BadCoordinate }
-    let result: Vec<cor.gpu.Val> = []
+    let result: Vec<corpuscle.gpu.Val> = []
     for i in 0..v.count()? {
         let xs = v.coord(mut k, i)?
         let ok = k.lt(xs[0], extents[0])
@@ -307,34 +307,34 @@ pub fn predicates(mut k: cor.gpu.Kernel, v: View, extents: [cor.gpu.Val]) -> Vec
     result
 }
 
-priv fn transfer<S: Tensor, D: Tensor>(mut k: cor.gpu.Kernel, src: S, dst: D, i: u64) fails { cor.layout.LayoutError } {
+priv fn transfer<S: Tensor, D: Tensor>(mut k: corpuscle.gpu.Kernel, src: S, dst: D, i: u64) fails { corpuscle.layout.LayoutError } {
     let x = src.read(mut k, i)?
     dst.write(mut k, i, x)?
 }
 
-pub fn copy_if<S: Tensor, D: Tensor>(mut k: cor.gpu.Kernel, guard: [cor.gpu.Val], src: S, dst: D) fails { cor.layout.LayoutError } {
+pub fn copy_if<S: Tensor, D: Tensor>(mut k: corpuscle.gpu.Kernel, guard: [corpuscle.gpu.Val], src: S, dst: D) fails { corpuscle.layout.LayoutError } {
     let n = src.count()?
     if dst.count()? != n || src.element() != dst.element() { fail .Incongruent }
     if !guard.is_empty() && guard.len() != n { fail .BadCoordinate }
-    for p in guard { if p.ty != cor.gpu.Ty.I1 { fail .BadCoordinate } }
+    for p in guard { if p.ty != corpuscle.gpu.Ty.I1 { fail .BadCoordinate } }
     for i in 0..n {
         if guard.is_empty() {
             transfer(mut k, src, dst, i)?
         } else {
             // Kernel.when runs its closure once at generation time and cannot propagate failures.
-            let result: Result<(), cor.layout.LayoutError> = .Ok(())
+            let result: Result<(), corpuscle.layout.LayoutError> = .Ok(())
             k.when(guard[i]) { mut k => result = try transfer(mut k, src, dst, i) }
             result?
         }
     }
 }
 
-pub fn copy_elements<S: Tensor, D: Tensor>(mut k: cor.gpu.Kernel, src: S, dst: D) fails { cor.layout.LayoutError } {
+pub fn copy_elements<S: Tensor, D: Tensor>(mut k: corpuscle.gpu.Kernel, src: S, dst: D) fails { corpuscle.layout.LayoutError } {
     copy_if(mut k, [], src, dst)?
 }
 
-pub fn transpose_views() -> str fails { cor.layout.LayoutError } {
-    let k = cor.gpu.kernel("transpose_views", 256, 32, 32)
+pub fn transpose_views() -> str fails { corpuscle.layout.LayoutError } {
+    let k = corpuscle.gpu.kernel("transpose_views", 256, 32, 32)
     let a = k.param(.Global)
     let b = k.param(.Global)
     let rows = k.param(.I32)
@@ -343,9 +343,9 @@ pub fn transpose_views() -> str fails { cor.layout.LayoutError } {
     let tid = k.tid()
     let bx = k.block_x()
     let by = k.block_y()
-    let shape = cor.layout.ints([32, 32])
-    let threads = cor.layout.row_major(cor.layout.ints([8, 32]))?
-    let line = cor.layout.col_major(cor.layout.int(32))?
+    let shape = corpuscle.layout.ints([32, 32])
+    let threads = corpuscle.layout.row_major(corpuscle.layout.ints([8, 32]))?
+    let line = corpuscle.layout.col_major(corpuscle.layout.int(32))?
     let tile = [line.clone(), move line]
     // The launch supplies actual extents. Tile the full nonnegative i32 domain.
     let bound = 1u64 << 31
@@ -353,8 +353,8 @@ pub fn transpose_views() -> str fails { cor.layout.LayoutError } {
     let dst = matrix(mut k, b, .F32, bound, bound, rows)?
     let input = local_tile(mut k, src, tile, [by, bx])?
     let output = local_tile(mut k, dst, tile, [bx, by])?
-    let normal = make_tensor(mut k, smem, .F32, cor.layout.row_major(shape)?, cor.gpu.PLAIN)?
-    let transposed = make_tensor(mut k, smem, .F32, cor.layout.col_major(shape)?, cor.gpu.PLAIN)?
+    let normal = make_tensor(mut k, smem, .F32, corpuscle.layout.row_major(shape)?, corpuscle.gpu.PLAIN)?
+    let transposed = make_tensor(mut k, smem, .F32, corpuscle.layout.col_major(shape)?, corpuscle.gpu.PLAIN)?
     let load = local_partition(mut k, input, threads, tid)?
     let stage = local_partition(mut k, normal, threads, tid)?
     let inside = predicates(mut k, load, [rows, cols])?

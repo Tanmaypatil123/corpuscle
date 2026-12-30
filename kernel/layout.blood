@@ -1,4 +1,4 @@
-namespace cor.layout
+namespace corpuscle.layout
 
 pub enum IntTuple { Int { value: u64 }, Tuple { items: Vec<IntTuple> } }
 pub struct Layout { pub shape: IntTuple, pub stride: IntTuple }

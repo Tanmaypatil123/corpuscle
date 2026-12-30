@@ -38,8 +38,8 @@ The core of a tiled transpose, from [tensor.blood](kernel/tensor.blood). Each bl
 
 ```blood
 let input = local_tile(mut k, src, tile, [by, bx])?
-let normal = make_tensor(mut k, smem, .F32, cor.layout.row_major(shape)?, cor.gpu.PLAIN)?
-let transposed = make_tensor(mut k, smem, .F32, cor.layout.col_major(shape)?, cor.gpu.PLAIN)?
+let normal = make_tensor(mut k, smem, .F32, corpuscle.layout.row_major(shape)?, corpuscle.gpu.PLAIN)?
+let transposed = make_tensor(mut k, smem, .F32, corpuscle.layout.col_major(shape)?, corpuscle.gpu.PLAIN)?
 
 let load = local_partition(mut k, input, threads, tid)?
 let stage = local_partition(mut k, normal, threads, tid)?
@@ -64,6 +64,7 @@ You don't need to install LLVM, MLIR or the CUDA toolkit.
 | Goal | You need |
 | --- | --- |
 | [Run the kernels](#run-the-kernels) | Python 3.10+, and an NVIDIA GPU with its driver |
+| [Write kernels in your own Blood project](#use-it-from-blood) | Blood 0.0.26, plus the tools below to compile the output |
 | [Build or change kernels](#build-or-change-kernels) | [pixi](https://pixi.sh), and a C compiler for Blood to link with. No GPU |
 
 ### Run the kernels
@@ -97,6 +98,36 @@ assert (y == x.T).all()
 ```
 
 [gpu_test.py](corpuscle/gpu_test.py) shows the arguments of every other kernel.
+
+### Use it from Blood
+
+Add the DSL to a Blood project:
+
+```sh
+blood pkg add github:Tanmaypatil123/corpuscle@v0.0.3 --path kernel --name corpuscle --caps=.Env,.Stdio
+```
+
+This program prints a vector-add kernel as MLIR:
+
+```blood
+namespace my_kernels
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let k = corpuscle.begin(corpuscle.layout(128, 4))
+    let a = corpuscle.tensor("a")
+    let b = corpuscle.tensor("b")
+    let out = corpuscle.tensor("out")
+    for v in 0..4 {
+        let lane = k.partition(v)
+        let sum = k.add(k.load(a, lane), k.load(b, lane))
+        k.store(out, lane, sum)
+        k.end_partition(lane)
+    }
+    std.sys.Stdio.write_out(k.finish())?
+}
+```
+
+`compile_one` in [build_kernels.py](tools/build_kernels.py) shows the commands that turn MLIR into a cubin. `corpuscle.gpu` and `corpuscle.tensor` hold the full builder that the kernels here use.
 
 ### Build or change kernels
 
@@ -157,7 +188,7 @@ pixi run tune gemm_mma_f16 sm_80 --gpu A100
 | `gemm_wgmma_f16`, `gemm_wgmma_bf16` | sm_90a | Warpgroup MMA, TMA copies, mbarrier ring |
 | `gemm_tcgen05_f16`, `gemm_tcgen05_bf16` | sm_100a | tcgen05 MMA, tensor memory, TMA copies, mbarrier ring |
 | `gemm_tcgen05_pair_f16`, `gemm_tcgen05_pair_bf16` | sm_100a | The same with two-block clusters, where one block issues MMAs for both |
-| `transpose_views` | sm_75 and later | `transpose` written with `cor.tensor` views, without address arithmetic |
+| `transpose_views` | sm_75 and later | `transpose` written with `corpuscle.tensor` views, without address arithmetic |
 | `softmax` | sm_75 and later | `exp2`, warp-wide shuffles and reductions |
 | `transpose16` | sm_90 and later | `ldmatrix` and `stmatrix` |
 | `chain_wgmma_f16`, `chain_wgmma_bf16` | sm_90a | (q·kᵀ)·v, with the inner product fed from registers. TMA loads and stores, one feeding warpgroup |
@@ -170,8 +201,8 @@ The chain kernels are attention without the softmax. They exist to test those pi
 
 | CuTe idea | Here |
 | --- | --- |
-| Layout algebra | [cor.layout](kernel/layout.blood): compose, complement, divide, product, inverse, slice |
-| Tensors, `local_tile`, `local_partition`, identity tensor | [cor.tensor](kernel/tensor.blood): `View`, with the coordinates of each element carried along |
+| Layout algebra | [corpuscle.layout](kernel/layout.blood): compose, complement, divide, product, inverse, slice |
+| Tensors, `local_tile`, `local_partition`, identity tensor | [corpuscle.tensor](kernel/tensor.blood): `View`, with the coordinates of each element carried along |
 | Register fragments, `copy`, predicates | `Fragment`, `copy_elements`, `copy_if`, `predicates` |
 | MMA accumulator partition | `Kernel.held` in [ops.blood](kernel/ops.blood) gives the row and column of each accumulator |
 | Producer and consumer barriers | `Pipe` and `Stage`: `acquire`, `ready`, `release` |
@@ -210,7 +241,7 @@ docs/            Benchmark methods and design notes
 
 ## Releasing
 
-CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the install link above.
+CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the version in the two install commands above.
 
 ## Roadmap
 

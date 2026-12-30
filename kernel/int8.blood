@@ -1,14 +1,14 @@
-namespace cor.kernels
+namespace corpuscle.kernels
 
 // Pitches count elements and can use the full unsigned 32-bit range.
-fn pitch_i8(mut k: cor.gpu.Kernel, pitch: cor.gpu.Val) -> cor.gpu.Val {
+fn pitch_i8(mut k: corpuscle.gpu.Kernel, pitch: corpuscle.gpu.Val) -> corpuscle.gpu.Val {
     k.op(.I64, "arith.extui %v${pitch.id} : i32 to i64")
 }
 
 // A lane reads four consecutive bytes of a. For b, ldmatrix.trans moves pairs of columns,
 // so read even and odd k rows separately. The swizzle uses row bits 1..3 for these loads.
-fn fragments_i8(mut k: cor.gpu.Kernel, a: cor.gpu.Tensor, b: cor.gpu.Tensor, lane: cor.gpu.Val,
-                row: cor.gpu.Val, col: cor.gpu.Val, height: u64) -> Fragment {
+fn fragments_i8(mut k: corpuscle.gpu.Kernel, a: corpuscle.gpu.Tensor, b: corpuscle.gpu.Tensor, lane: corpuscle.gpu.Val,
+                row: corpuscle.gpu.Val, col: corpuscle.gpu.Val, height: u64) -> Fragment {
     let zero = k.int(0)
     let r = k.remi(lane, 16)
     let top = k.divi(lane, 16)
@@ -26,19 +26,19 @@ fn fragments_i8(mut k: cor.gpu.Kernel, a: cor.gpu.Tensor, b: cor.gpu.Tensor, lan
 }
 
 // Select one byte of each pair and interleave the rows into k order.
-fn permute(mut k: cor.gpu.Kernel, a: cor.gpu.Val, b: cor.gpu.Val, mask: u64) -> cor.gpu.Val {
+fn permute(mut k: corpuscle.gpu.Kernel, a: corpuscle.gpu.Val, b: corpuscle.gpu.Val, mask: u64) -> corpuscle.gpu.Val {
     let sel = k.int(mask)
     k.op(.I32, "nvvm.prmt <default> %v${sel.id}, %v${a.id}, %v${b.id} : i32")
 }
 
 // Two k halves for the even columns, then two for the odd columns.
-fn columns_i8(mut k: cor.gpu.Kernel, b: [cor.gpu.Val; 4]) -> [cor.gpu.Val; 4] {
+fn columns_i8(mut k: corpuscle.gpu.Kernel, b: [corpuscle.gpu.Val; 4]) -> [corpuscle.gpu.Val; 4] {
     [permute(mut k, b[0], b[1], 0x6240), permute(mut k, b[2], b[3], 0x6240),
      permute(mut k, b[0], b[1], 0x7351), permute(mut k, b[2], b[3], 0x7351)]
 }
 
 // One lane has columns 0,2 and 1,3 in consecutive MMAs. Join the neighbours on the way to shared.
-fn store_interleaved(mut k: cor.gpu.Kernel, tile: cor.gpu.Tensor, held: cor.gpu.Held, acc: [cor.gpu.Reg]) {
+fn store_interleaved(mut k: corpuscle.gpu.Kernel, tile: corpuscle.gpu.Tensor, held: corpuscle.gpu.Held, acc: [corpuscle.gpu.Reg]) {
     for j in 0..4u64 {
         for i in 0..4u64 {
             let (row, pair) = held.at(mut k, j * 4 + i)
@@ -53,7 +53,7 @@ fn store_interleaved(mut k: cor.gpu.Kernel, tile: cor.gpu.Tensor, held: cor.gpu.
 }
 
 // A whole 256x128 tile of i32 would need 128 KB. Each warp contributes 16 rows per stripe.
-fn store_i32(mut k: cor.gpu.Kernel, out: Output, acc: [cor.gpu.Reg]) {
+fn store_i32(mut k: corpuscle.gpu.Kernel, out: Output, acc: [corpuscle.gpu.Reg]) {
     let stripe = out.clone()
     stripe.height = out.height / 4
     stripe.own_col = k.divi(out.own_col, 2)

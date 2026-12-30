@@ -1,4 +1,4 @@
-namespace cor.kernels
+namespace corpuscle.kernels
 
 // FlashAttention-4 forward pass for sm_100a: o = softmax(q * k^T / sqrt(128)) * v with head dimension 128.
 //
@@ -19,13 +19,13 @@ const RISE: u64 = 8
 const O_AT: u64 = 256
 const P_AT: u64 = 384
 
-struct Turns { scored: cor.gpu.Val, read: cor.gpu.Val, topped: cor.gpu.Val, ready: cor.gpu.Val, done: cor.gpu.Val, summed: cor.gpu.Val }
-fn turns(mut k: cor.gpu.Kernel) -> Turns {
+struct Turns { scored: corpuscle.gpu.Val, read: corpuscle.gpu.Val, topped: corpuscle.gpu.Val, ready: corpuscle.gpu.Val, done: corpuscle.gpu.Val, summed: corpuscle.gpu.Val }
+fn turns(mut k: corpuscle.gpu.Kernel) -> Turns {
     let bars = k.shared(10 * 8)
     let at = [k.offset_by(bars, i * 8) for i in [0u64, 2, 4, 6, 8, 9]]
     Turns { scored: at[0], read: at[1], topped: at[2], ready: at[3], done: at[4], summed: at[5] }
 }
-fn Turns.init(b: Turns, mut k: cor.gpu.Kernel) {
+fn Turns.init(b: Turns, mut k: corpuscle.gpu.Kernel) {
     for i in 0..2u64 {
         let scored = k.offset_by(b.scored, i * 8)
         k.mbar_init(scored, 1)
@@ -42,7 +42,7 @@ fn Turns.init(b: Turns, mut k: cor.gpu.Kernel) {
 // A barrier only remembers whether an odd or even number of phases completed, so nobody may fall two behind.
 // Separate barriers for even and odd tiles ensure that, since tile t + 2 waits for t everywhere. Returns the one for tile
 // t, and its parity.
-fn turn(mut k: cor.gpu.Kernel, bars: cor.gpu.Val, t: cor.gpu.Val) -> (cor.gpu.Val, cor.gpu.Val) {
+fn turn(mut k: corpuscle.gpu.Kernel, bars: corpuscle.gpu.Val, t: corpuscle.gpu.Val) -> (corpuscle.gpu.Val, corpuscle.gpu.Val) {
     let which = k.remi(t, 2)
     let lap = k.divi(t, 2)
     (k.offset(bars, which, .I64), k.remi(lap, 2))
@@ -51,7 +51,7 @@ fn turn(mut k: cor.gpu.Kernel, bars: cor.gpu.Val, t: cor.gpu.Val) -> (cor.gpu.Va
 // Hide the scores of a lane's row past its visible columns. The minimum with (seen - column) * 2^100, where seen is
 // half less than the visible count, leaves visible scores alone and puts hidden ones below the lowest top. A
 // comparison per column would need far more predicates than a thread has.
-fn hide(mut k: cor.gpu.Kernel, x: [cor.gpu.Reg], room: cor.gpu.Val) {
+fn hide(mut k: corpuscle.gpu.Kernel, x: [corpuscle.gpu.Reg], room: corpuscle.gpu.Val) {
     let columns = k.to_float(room)
     let half = k.real("-0.5")
     let seen = k.fadd(columns, half)
@@ -67,13 +67,13 @@ fn hide(mut k: cor.gpu.Kernel, x: [cor.gpu.Reg], room: cor.gpu.Val) {
     }
 }
 // Store p = 2^(score * scale - top), rounded to 16 bits for the next MMA, and return its FP32 sum.
-fn weigh(mut k: cor.gpu.Kernel, ty: cor.gpu.Ty, x: [cor.gpu.Reg], scale: cor.gpu.Val, top: cor.gpu.Val, to: cor.gpu.Val, row: cor.gpu.Val) -> cor.gpu.Val {
+fn weigh(mut k: corpuscle.gpu.Kernel, ty: corpuscle.gpu.Ty, x: [corpuscle.gpu.Reg], scale: corpuscle.gpu.Val, top: corpuscle.gpu.Val, to: corpuscle.gpu.Val, row: corpuscle.gpu.Val) -> corpuscle.gpu.Val {
     let total = k.zero(.F32)
     let down = k.fsub(total, top)
     for part in 0..4u64 {
-        let words: Vec<cor.gpu.Val> = []
+        let words: Vec<corpuscle.gpu.Val> = []
         for i in 0..16u64 {
-            let both: Vec<cor.gpu.Val> = []
+            let both: Vec<corpuscle.gpu.Val> = []
             for j in 0..2u64 {
                 let score = k.get(x[part * 32 + i * 2 + j])
                 let e = k.fma(score, scale, down)
@@ -95,9 +95,9 @@ fn weigh(mut k: cor.gpu.Kernel, ty: cor.gpu.Ty, x: [cor.gpu.Reg], scale: cor.gpu
 // q, k, v and o are tensor maps over (batch, head, row, 128) with boxes of 128 rows by 64 columns. The grid is
 // (m / 128, heads, batch). With causal set, row i only sees columns up to i. Rows that see nothing give zeros.
 // Every q * k^T must stay within 2^25, where rounding the top still leaves p far from overflow.
-pub fn fa4(ty: cor.gpu.Ty) -> str {
-    let name = if ty == cor.gpu.Ty.BF16 { "fa4_bf16" } else { "fa4_f16" }
-    let k = cor.gpu.kernel(name, 320, 128, 128)
+pub fn fa4(ty: corpuscle.gpu.Ty) -> str {
+    let name = if ty == corpuscle.gpu.Ty.BF16 { "fa4_bf16" } else { "fa4_f16" }
+    let k = corpuscle.gpu.kernel(name, 320, 128, 128)
     let s = stream(mut k)
     let causal = k.param(.I32)
     let zero = k.int(0)
@@ -232,7 +232,7 @@ pub fn fa4(ty: cor.gpu.Ty) -> str {
             let (scored, parity) = turn(mut k, bars.scored, t)
             k.mbar_wait(scored, parity)
             k.tcgen05_fence(false)
-            let x: Vec<cor.gpu.Reg> = []
+            let x: Vec<corpuscle.gpu.Reg> = []
             for part in 0..4u64 {
                 let p = k.tmem_at(scores, warp_row, part * 32)
                 for v in k.tmem_load(p, 32) { x.push(k.reg(v)) }
@@ -299,7 +299,7 @@ pub fn fa4(ty: cor.gpu.Ty) -> str {
                 let shrink = k.exp2(drop)
                 for part in 0..4u64 {
                     let p = k.tmem_at(base, warp_row, O_AT + part * 32)
-                    let y: Vec<cor.gpu.Val> = []
+                    let y: Vec<corpuscle.gpu.Val> = []
                     for v in k.tmem_load(p, 32) { y.push(k.fmul(v, shrink)) }
                     k.tmem_store(p, y)
                 }
@@ -323,8 +323,8 @@ pub fn fa4(ty: cor.gpu.Ty) -> str {
     let finishes = k.eq(team, zero)
     k.when(finishes) { mut k =>
         k.mbar_wait(bars.summed, zero)
-        let sums: Vec<cor.gpu.Val> = []
-        let ends: Vec<cor.gpu.Val> = []
+        let sums: Vec<corpuscle.gpu.Val> = []
+        let ends: Vec<corpuscle.gpu.Val> = []
         for i in 0..2u64 {
             let which = k.int(i)
             let p = row_at(mut k, sv, which, row)
@@ -352,9 +352,9 @@ pub fn fa4(ty: cor.gpu.Ty) -> str {
             let p = k.tmem_at(base, warp_row, O_AT + part * 32)
             let x = k.tmem_load(p, 32)
             let panel = k.offset_by(sq, part / 2 * TILE)
-            let tile = cor.gpu.Tensor { ptr: panel, ty, stride: [sixty_four, step], swizzle: cor.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
+            let tile = corpuscle.gpu.Tensor { ptr: panel, ty, stride: [sixty_four, step], swizzle: corpuscle.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
             for q in 0..4u64 {
-                let eight: Vec<cor.gpu.Val> = []
+                let eight: Vec<corpuscle.gpu.Val> = []
                 for j in 0..8u64 {
                     let y = k.fmul(x[q * 8 + j], inverse)
                     let v = k.select(sees, y, blank)
@@ -386,13 +386,13 @@ pub fn fa4(ty: cor.gpu.Ty) -> str {
     k.finish()
 }
 // One FP32 per row for even or odd tiles.
-fn row_at(mut k: cor.gpu.Kernel, p: cor.gpu.Val, which: cor.gpu.Val, row: cor.gpu.Val) -> cor.gpu.Val {
+fn row_at(mut k: corpuscle.gpu.Kernel, p: corpuscle.gpu.Val, which: corpuscle.gpu.Val, row: corpuscle.gpu.Val) -> corpuscle.gpu.Val {
     let far = k.muli(which, 128)
     let at = k.add(far, row)
     k.offset(p, at, .F32)
 }
 // Load tile t of k or v once its stage is free.
-fn feed(mut k: cor.gpu.Kernel, map: cor.gpu.Val, pipe: cor.gpu.Pipe, to: cor.gpu.Val, t: cor.gpu.Val, head: cor.gpu.Val, batch: cor.gpu.Val) {
+fn feed(mut k: corpuscle.gpu.Kernel, map: corpuscle.gpu.Val, pipe: corpuscle.gpu.Pipe, to: corpuscle.gpu.Val, t: corpuscle.gpu.Val, head: corpuscle.gpu.Val, batch: corpuscle.gpu.Val) {
     let st = pipe.stage(mut k, t)
     st.acquire(mut k, 2 * TILE)
     let at = k.muli(st.slot, 2 * TILE)
@@ -406,13 +406,13 @@ fn feed(mut k: cor.gpu.Kernel, map: cor.gpu.Val, pipe: cor.gpu.Pipe, to: cor.gpu
 }
 // A descriptor or tensor-memory address that is a constant away from another. The issuer's speed limits the whole
 // block, so it computes each address with one addition.
-fn step(mut k: cor.gpu.Kernel, d: cor.gpu.Val, bytes: u64) -> cor.gpu.Val {
+fn step(mut k: corpuscle.gpu.Kernel, d: corpuscle.gpu.Val, bytes: u64) -> corpuscle.gpu.Val {
     let by = k.op(.I64, "arith.constant ${bytes / 16} : i64")
     k.add(d, by)
 }
 const STAGES: u64 = 3
 // scores = q * k^T for tile t. The caller has waited until the scores of tile t - 2 are read.
-fn score(mut k: cor.gpu.Kernel, ty: cor.gpu.Ty, base: cor.gpu.Val, sq: cor.gpu.Val, sk: cor.gpu.Val, keys: cor.gpu.Pipe, bars: Turns, t: cor.gpu.Val) {
+fn score(mut k: corpuscle.gpu.Kernel, ty: corpuscle.gpu.Ty, base: corpuscle.gpu.Val, sq: corpuscle.gpu.Val, sk: corpuscle.gpu.Val, keys: corpuscle.gpu.Pipe, bars: Turns, t: corpuscle.gpu.Val) {
     let st = keys.stage(mut k, t)
     st.ready(mut k)
     let at = k.muli(st.slot, 2 * TILE)
@@ -440,7 +440,7 @@ fn score(mut k: cor.gpu.Kernel, ty: cor.gpu.Ty, base: cor.gpu.Val, sq: cor.gpu.V
     }
 }
 // o += p * v for the same tile.
-fn mix(mut k: cor.gpu.Kernel, ty: cor.gpu.Ty, base: cor.gpu.Val, sv: cor.gpu.Val, st: cor.gpu.Stage, t: cor.gpu.Val) {
+fn mix(mut k: corpuscle.gpu.Kernel, ty: corpuscle.gpu.Ty, base: corpuscle.gpu.Val, sv: corpuscle.gpu.Val, st: corpuscle.gpu.Stage, t: corpuscle.gpu.Val) {
     let zero = k.int(0)
     let at = k.muli(st.slot, 2 * TILE)
     let pv = k.offset(sv, at, .I8)

@@ -19,11 +19,11 @@ The generator specializes four guarded operations per thread. The first draft su
 
 ```blood
 pub fn vector_add() -> str {
-    let tv = cor.layout(128, 4)
-    let k = cor.begin(tv)
-    let a = cor.tensor("a")
-    let b = cor.tensor("b")
-    let out = cor.tensor("out")
+    let tv = corpuscle.layout(128, 4)
+    let k = corpuscle.begin(tv)
+    let a = corpuscle.tensor("a")
+    let b = corpuscle.tensor("b")
+    let out = corpuscle.tensor("out")
     for v in 0..tv.values {
         let lane = k.partition(v)
         let x = k.load(a, lane)

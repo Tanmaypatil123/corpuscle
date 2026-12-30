@@ -1,4 +1,4 @@
-namespace cor.gpu
+namespace corpuscle.gpu
 
 // Math, warp communication and synchronization that kernels share across GPU generations.
 pub fn Kernel.real(mut k: Kernel, text: str) -> Val { k.op(.F32, "arith.constant $text : f32") }

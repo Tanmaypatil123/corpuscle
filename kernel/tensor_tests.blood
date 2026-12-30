@@ -1,4 +1,4 @@
-namespace cor.tensor
+namespace corpuscle.tensor
 
 // Interpret the same digit lists that apply lowers to GPU operations.
 priv fn evaluate(ds: [Digit], inputs: [u64]) -> u64 {
@@ -12,22 +12,22 @@ priv fn evaluate(ds: [Digit], inputs: [u64]) -> u64 {
 }
 
 test "fixed coordinates decode nested modes before the swizzle" {
-    let shape = cor.layout.tup([cor.layout.ints([4, 2]), cor.layout.int(4), cor.layout.int(8)])
-    let stride = cor.layout.tup([cor.layout.ints([8, 128]), cor.layout.int(32), cor.layout.int(1)])
-    let l = cor.layout.make(shape, stride)?
-    let s = cor.layout.Swizzle { bits: 3, base: 0, shift: 3 }
+    let shape = corpuscle.layout.tup([corpuscle.layout.ints([4, 2]), corpuscle.layout.int(4), corpuscle.layout.int(8)])
+    let stride = corpuscle.layout.tup([corpuscle.layout.ints([8, 128]), corpuscle.layout.int(32), corpuscle.layout.int(1)])
+    let l = corpuscle.layout.make(shape, stride)?
+    let s = corpuscle.layout.Swizzle { bits: 3, base: 0, shift: 3 }
     let plan = cut(l, [true, false, true])?
     for x in 0..8 {
         for z in 0..8 {
             let base = evaluate(plan.digits, [x, z])
             for y in 0..4 {
                 let off = base + plan.kept.at(y)?
-                assert off == l.at_coord(cor.layout.ints([x, y, z]))?
+                assert off == l.at_coord(corpuscle.layout.ints([x, y, z]))?
                 assert s.at(off) == (off ^ (x % 4 + y % 2 * 4))
             }
         }
     }
-    let k = cor.gpu.kernel("slice", 32, 1, 1)
+    let k = corpuscle.gpu.kernel("slice", 32, 1, 1)
     let ptr = k.shared(1024)
     let v = make_tensor(mut k, ptr, .F32, l, s)?
     let tid = k.tid()
@@ -41,16 +41,16 @@ test "fixed coordinates decode nested modes before the swizzle" {
 }
 
 test "thread coordinates invert permuted and interleaved thread layouts" {
-    let shape = cor.layout.tup([cor.layout.ints([2, 4]), cor.layout.int(3)])
-    let steps = cor.layout.tup([cor.layout.ints([12, 1]), cor.layout.int(4)])
-    let t = cor.layout.make(shape, steps)?
+    let shape = corpuscle.layout.tup([corpuscle.layout.ints([2, 4]), corpuscle.layout.int(3)])
+    let steps = corpuscle.layout.tup([corpuscle.layout.ints([12, 1]), corpuscle.layout.int(4)])
+    let t = corpuscle.layout.make(shape, steps)?
     let digits = thread_digits(t)?
-    let l = cor.layout.row_major(cor.layout.ints([16, 9]))?
+    let l = corpuscle.layout.row_major(corpuscle.layout.ints([16, 9]))?
     let p = partition_cut(l, thread_tiler(t)?)?
     let seen = Set.new<u64>()
     for tid in 0..t.size()? {
         let xy = [evaluate(ds, [tid]) for ds in digits]
-        assert t.at_coord(cor.layout.ints(xy))? == tid
+        assert t.at_coord(corpuscle.layout.ints(xy))? == tid
         let base = evaluate(p.digits, xy)
         for i in 0..p.kept.size()? {
             let off = base + p.kept.at(i)?
@@ -59,28 +59,28 @@ test "thread coordinates invert permuted and interleaved thread layouts" {
         }
     }
     assert seen.len() == l.size()?
-    let bad = cor.layout.make(cor.layout.ints([2, 2]), cor.layout.ints([1, 1]))?
+    let bad = corpuscle.layout.make(corpuscle.layout.ints([2, 2]), corpuscle.layout.ints([1, 1]))?
     assert (try thread_digits(bad)).is_err()
 }
 
 priv struct Access { block: Cut, thread: Cut }
 
-priv fn access(l: cor.layout.Layout, tiles: [cor.layout.Layout], threads: [cor.layout.Layout]) -> Access fails { cor.layout.LayoutError } {
+priv fn access(l: corpuscle.layout.Layout, tiles: [corpuscle.layout.Layout], threads: [corpuscle.layout.Layout]) -> Access fails { corpuscle.layout.LayoutError } {
     let block = tile_cut(l, tiles)?
     let thread = partition_cut(block.kept, threads)?
     Access { block: move block, thread: move thread }
 }
 
-priv fn sample(p: Access, block: [u64], thread: [u64], i: u64) -> u64 fails { cor.layout.LayoutError } {
+priv fn sample(p: Access, block: [u64], thread: [u64], i: u64) -> u64 fails { corpuscle.layout.LayoutError } {
     evaluate(p.block.digits, block) + evaluate(p.thread.digits, thread) + p.thread.kept.at(i)?
 }
 
 test "a singleton row still has distinct coordinates past its edge" {
-    let l = cor.layout.make(cor.layout.ints([1, 7]), cor.layout.ints([0, 1]))?
+    let l = corpuscle.layout.make(corpuscle.layout.ints([1, 7]), corpuscle.layout.ints([0, 1]))?
     let axes = identity(l)?
-    let t = cor.layout.row_major(cor.layout.ints([2, 2]))?
+    let t = corpuscle.layout.row_major(corpuscle.layout.ints([2, 2]))?
     let ts = thread_tiler(t)?
-    let line = cor.layout.col_major(cor.layout.int(4))?
+    let line = corpuscle.layout.col_major(corpuscle.layout.int(4))?
     let tiles = [line.clone(), move line]
     let row = access(axes[0], tiles, ts)?
     let col = access(axes[1], tiles, ts)?
@@ -100,17 +100,17 @@ test "a singleton row still has distinct coordinates past its edge" {
 }
 
 test "all 256 threads cover full and partial transpose tiles once in both directions" {
-    let t = cor.layout.row_major(cor.layout.ints([8, 32]))?
+    let t = corpuscle.layout.row_major(corpuscle.layout.ints([8, 32]))?
     let digits = thread_digits(t)?
     let ts = thread_tiler(t)?
-    let line = cor.layout.col_major(cor.layout.int(32))?
+    let line = corpuscle.layout.col_major(corpuscle.layout.int(32))?
     let tiles = [line.clone(), move line]
-    let shape = cor.layout.ints([32, 32])
-    let normal = partition_cut(cor.layout.row_major(shape)?, ts)?
-    let transposed = partition_cut(cor.layout.col_major(shape)?, ts)?
-    let sw = cor.layout.Swizzle { bits: 5, base: 0, shift: 5 }
+    let shape = corpuscle.layout.ints([32, 32])
+    let normal = partition_cut(corpuscle.layout.row_major(shape)?, ts)?
+    let transposed = partition_cut(corpuscle.layout.col_major(shape)?, ts)?
+    let sw = corpuscle.layout.Swizzle { bits: 5, base: 0, shift: 5 }
     let bound = 1u64 << 31
-    let l = cor.layout.make(cor.layout.ints([bound, bound]), cor.layout.ints([0, 1]))?
+    let l = corpuscle.layout.make(corpuscle.layout.ints([bound, bound]), corpuscle.layout.ints([0, 1]))?
     let axes = identity(l)?
     let row = access(axes[0], tiles, ts)?
     let col = access(axes[1], tiles, ts)?
@@ -165,21 +165,21 @@ test "all 256 threads cover full and partial transpose tiles once in both direct
 }
 
 test "views divide by layout or by mode and fragments use compact logical order" {
-    let k = cor.gpu.kernel("fragments", 8, 4, 8)
+    let k = corpuscle.gpu.kernel("fragments", 8, 4, 8)
     let a = k.param(.Global)
     let m = k.param(.I32)
     let n = k.param(.I32)
     let tid = k.tid()
     let ptr = k.shared(128)
-    let shape = cor.layout.ints([4, 8])
-    let l = cor.layout.row_major(shape)?
-    let tile = make_tensor(mut k, ptr, .F32, l, cor.gpu.PLAIN)?
-    let line = cor.layout.col_major(cor.layout.int(2))?
-    let modes: Vec<cor.layout.Layout> = [line.clone(), line.clone()]
-    assert zipped_divide(tile, modes)?.layout().text() == cor.layout.zipped_divide(l, modes)?.text()
-    assert zipped_divide(tile, line)?.layout().text() == cor.layout.zipped_divide(l, line)?.text()
+    let shape = corpuscle.layout.ints([4, 8])
+    let l = corpuscle.layout.row_major(shape)?
+    let tile = make_tensor(mut k, ptr, .F32, l, corpuscle.gpu.PLAIN)?
+    let line = corpuscle.layout.col_major(corpuscle.layout.int(2))?
+    let modes: Vec<corpuscle.layout.Layout> = [line.clone(), line.clone()]
+    assert zipped_divide(tile, modes)?.layout().text() == corpuscle.layout.zipped_divide(l, modes)?.text()
+    assert zipped_divide(tile, line)?.layout().text() == corpuscle.layout.zipped_divide(l, line)?.text()
     let src = matrix(mut k, a, .F32, 4, 8, n)?
-    let threads = cor.layout.col_major(cor.layout.ints([2, 4]))?
+    let threads = corpuscle.layout.col_major(corpuscle.layout.ints([2, 4]))?
     let g = local_partition(mut k, src, threads, tid)?
     let s = local_partition(mut k, tile, threads, tid)?
     let f = make_like(mut k, g)?
@@ -194,7 +194,7 @@ test "views divide by layout or by mode and fragments use compact logical order"
     copy_elements(mut k, s, s)?
     copy_elements(mut k, g, g)?
     for i in 0..4 {
-        let c = cor.layout.ints([i%2, i/2])
+        let c = corpuscle.layout.ints([i%2, i/2])
         assert f.layout.at_coord(c)? == i
         let x = f.get_coord(mut k, c)?
         h.set(mut k, i, x)

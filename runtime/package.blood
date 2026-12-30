@@ -1,7 +1,7 @@
 Package {
-    name: "cor_runtime"
+    name: "corpuscle_runtime"
     version: "0.1.0"
-    entry: "cor_runtime.main"
+    entry: "corpuscle_runtime.main"
     ffi: Ffi {
         symbols: [
             "cuInit",
@@ -27,10 +27,10 @@ Package {
             "cuEventRecord",
             "cuEventSynchronize",
             "cuEventElapsedTime",
-            "cor_clock",
-            "cor_frequency",
-            "cor_params",
-            "cor_release",
+            "corpuscle_clock",
+            "corpuscle_frequency",
+            "corpuscle_params",
+            "corpuscle_release",
         ]
         common: Link { libs: ["cuda"], c_sources: ["abi.c"] }
     }

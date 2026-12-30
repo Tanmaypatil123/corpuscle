@@ -1,11 +1,11 @@
-namespace cor.kernels
+namespace corpuscle.kernels
 
 // Small kernels that exercise the pieces an attention kernel is made of.
 
 // Softmax of each row of an m x n FP32 matrix. Scores of -infinity are masked, and a fully masked row gives
 // zeros. A warp owns a row and makes three passes over it.
 pub fn softmax() -> str {
-    let k = cor.gpu.kernel("softmax", 256, 8, 1)
+    let k = corpuscle.gpu.kernel("softmax", 256, 8, 1)
     let x = k.param(.Global)
     let y = k.param(.Global)
     let m = k.param(.I32)
@@ -13,8 +13,8 @@ pub fn softmax() -> str {
     let ldx = k.param(.I32)
     let ldy = k.param(.I32)
     let one = k.int(1)
-    let tx = cor.gpu.tensor(x, .F32, [ldx, one])
-    let ty = cor.gpu.tensor(y, .F32, [ldy, one])
+    let tx = corpuscle.gpu.tensor(x, .F32, [ldx, one])
+    let ty = corpuscle.gpu.tensor(y, .F32, [ldy, one])
     let tid = k.tid()
     let lane = k.remi(tid, 32)
     let warp = k.divi(tid, 32)
@@ -69,18 +69,18 @@ pub fn softmax() -> str {
 }
 
 // Transpose of 16-bit elements in 64 x 64 tiles, turned around in registers by ldmatrix and stmatrix.
-pub fn transpose16() -> str fails { cor.layout.LayoutError } {
-    let ty = cor.gpu.Ty.F16
-    let k = cor.gpu.kernel("transpose16", 128, 64, 64)
+pub fn transpose16() -> str fails { corpuscle.layout.LayoutError } {
+    let ty = corpuscle.gpu.Ty.F16
+    let k = corpuscle.gpu.kernel("transpose16", 128, 64, 64)
     let a = k.param(.Global)
     let b = k.param(.Global)
     let rows = k.param(.I32)
     let cols = k.param(.I32)
     let one = k.int(1)
-    let src = cor.gpu.tensor(a, ty, [cols, one])
-    let dst = cor.gpu.tensor(b, ty, [rows, one])
-    let square = cor.layout.row_major(cor.layout.ints([64, 64]))?
-    let swizzle = cor.layout.Swizzle { bits: 3, base: 3, shift: 3 }
+    let src = corpuscle.gpu.tensor(a, ty, [cols, one])
+    let dst = corpuscle.gpu.tensor(b, ty, [rows, one])
+    let square = corpuscle.layout.row_major(corpuscle.layout.ints([64, 64]))?
+    let swizzle = corpuscle.layout.Swizzle { bits: 3, base: 3, shift: 3 }
     let pa = k.shared(64 * 64 * 2)
     let pb = k.shared(64 * 64 * 2)
     let ta = k.view(pa, ty, square, swizzle)
@@ -150,13 +150,13 @@ pub fn transpose16() -> str fails { cor.layout.LayoutError } {
 // Attention without the softmax: o = (q * k^T) * v, with the inner product rounded to 16 bits. q is m x 64,
 // k and v are n x 64, and o is m x 64. n streams through in tiles of 128. Matrix data only moves by TMA.
 const TILE: u64 = 128 * 128
-struct Stream { q: cor.gpu.Val, k: cor.gpu.Val, v: cor.gpu.Val, o: cor.gpu.Val, m: cor.gpu.Val, n: cor.gpu.Val }
-fn stream(mut k: cor.gpu.Kernel) -> Stream {
+struct Stream { q: corpuscle.gpu.Val, k: corpuscle.gpu.Val, v: corpuscle.gpu.Val, o: corpuscle.gpu.Val, m: corpuscle.gpu.Val, n: corpuscle.gpu.Val }
+fn stream(mut k: corpuscle.gpu.Kernel) -> Stream {
     Stream { q: k.param(.Global), k: k.param(.Global), v: k.param(.Global), o: k.param(.Global), m: k.param(.I32), n: k.param(.I32) }
 }
 // The one producer thread: q once, then a tile of k and v for each stage.
-fn Stream.produce(s: Stream, mut k: cor.gpu.Kernel, once: cor.gpu.Pipe, pipe: cor.gpu.Pipe, sq: cor.gpu.Val, skv: cor.gpu.Val,
-                  row0: cor.gpu.Val, tiles: cor.gpu.Val, height: u64) {
+fn Stream.produce(s: Stream, mut k: corpuscle.gpu.Kernel, once: corpuscle.gpu.Pipe, pipe: corpuscle.gpu.Pipe, sq: corpuscle.gpu.Val, skv: corpuscle.gpu.Val,
+                  row0: corpuscle.gpu.Val, tiles: corpuscle.gpu.Val, height: u64) {
     let zero = k.int(0)
     let first = once.stage(mut k, zero)
     first.acquire(mut k, height * 128)
@@ -176,9 +176,9 @@ fn Stream.produce(s: Stream, mut k: cor.gpu.Kernel, once: cor.gpu.Pipe, pipe: co
 
 // Hopper: warpgroup 0 feeds and warpgroup 1 multiplies. The inner product goes straight from its
 // accumulators into the A side of the outer one.
-pub fn chain_wgmma(ty: cor.gpu.Ty) -> str {
-    let name = if ty == cor.gpu.Ty.BF16 { "chain_wgmma_bf16" } else { "chain_wgmma_f16" }
-    let k = cor.gpu.kernel(name, 256, 64, 64)
+pub fn chain_wgmma(ty: corpuscle.gpu.Ty) -> str {
+    let name = if ty == corpuscle.gpu.Ty.BF16 { "chain_wgmma_bf16" } else { "chain_wgmma_f16" }
+    let k = corpuscle.gpu.kernel(name, 256, 64, 64)
     let s = stream(mut k)
     let zero = k.int(0)
     let tid = k.tid()
@@ -200,9 +200,9 @@ pub fn chain_wgmma(ty: cor.gpu.Ty) -> str {
         let member = k.remi(tid, 128)
         let leader = k.eq(member, zero)
         let blank = k.zero(.F32)
-        let inner: Vec<cor.gpu.Reg> = []
+        let inner: Vec<corpuscle.gpu.Reg> = []
         for _i in 0..64u64 { inner.push(k.reg(blank)) }
-        let outer: Vec<cor.gpu.Reg> = []
+        let outer: Vec<corpuscle.gpu.Reg> = []
         for _i in 0..32u64 { outer.push(k.reg(blank)) }
         let q_in = once.stage(mut k, zero)
         q_in.ready(mut k)
@@ -212,8 +212,8 @@ pub fn chain_wgmma(ty: cor.gpu.Ty) -> str {
             let at = k.muli(st.slot, 2 * TILE)
             let from_k = k.offset(skv, at, .I8)
             for r in inner { k.set(r, blank) }
-            let da: Vec<cor.gpu.Val> = []
-            let db: Vec<cor.gpu.Val> = []
+            let da: Vec<corpuscle.gpu.Val> = []
+            let db: Vec<corpuscle.gpu.Val> = []
             for i in 0..4u64 {
                 let step = k.int(i * 32)
                 let pq = k.offset(sq, step, .I8)
@@ -225,9 +225,9 @@ pub fn chain_wgmma(ty: cor.gpu.Ty) -> str {
             k.wgmma_kt(ty, da, db, inner)
             k.wgmma_commit()
             k.wgmma_wait(0)
-            let scores: Vec<cor.gpu.Val> = []
+            let scores: Vec<corpuscle.gpu.Val> = []
             for r in inner { scores.push(k.get(r)) }
-            let words: Vec<cor.gpu.Val> = []
+            let words: Vec<corpuscle.gpu.Val> = []
             for i in 0..8u64 {
                 for w in k.mma_words(ty, scores.view_of()[i*8..i*8+8]) { words.push(w) }
             }
@@ -248,7 +248,7 @@ pub fn chain_wgmma(ty: cor.gpu.Ty) -> str {
         let held = k.held(warp_row, zero, 8)
         let sixty_four = k.int(64)
         let one = k.int(1)
-        let tile = cor.gpu.Tensor { ptr: sq, ty, stride: [sixty_four, one], swizzle: cor.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
+        let tile = corpuscle.gpu.Tensor { ptr: sq, ty, stride: [sixty_four, one], swizzle: corpuscle.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
         for i in 0..16u64 {
             let (r, c) = held.at(mut k, i * 2)
             let x0 = k.get(outer[i * 2])
@@ -271,9 +271,9 @@ pub fn chain_wgmma(ty: cor.gpu.Ty) -> str {
 
 // Blackwell: warps 0 to 3 round the scores, warp 4 issues every MMA, and warp 5 feeds. Tensor memory holds the
 // scores in columns 0-127, their 16-bit copy in 128-191, and the result in 192-255.
-pub fn chain_tcgen05(ty: cor.gpu.Ty) -> str {
-    let name = if ty == cor.gpu.Ty.BF16 { "chain_tcgen05_bf16" } else { "chain_tcgen05_f16" }
-    let k = cor.gpu.kernel(name, 192, 128, 64)
+pub fn chain_tcgen05(ty: corpuscle.gpu.Ty) -> str {
+    let name = if ty == corpuscle.gpu.Ty.BF16 { "chain_tcgen05_bf16" } else { "chain_tcgen05_f16" }
+    let k = corpuscle.gpu.kernel(name, 192, 128, 64)
     let s = stream(mut k)
     let zero = k.int(0)
     let tid = k.tid()
@@ -366,7 +366,7 @@ pub fn chain_tcgen05(ty: cor.gpu.Ty) -> str {
             k.mbar_wait(scored, parity)
             k.tcgen05_fence(false)
             for half in 0..2u64 {
-                let words: Vec<cor.gpu.Val> = []
+                let words: Vec<corpuscle.gpu.Val> = []
                 for part in 0..2u64 {
                     let p = k.tmem_at(base, warp_row, half * 64 + part * 32)
                     let x = k.tmem_load(p, 32)
@@ -389,12 +389,12 @@ pub fn chain_tcgen05(ty: cor.gpu.Ty) -> str {
         let blank = k.zero(.F32)
         let sixty_four = k.int(64)
         let one = k.int(1)
-        let tile = cor.gpu.Tensor { ptr: sq, ty, stride: [sixty_four, one], swizzle: cor.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
+        let tile = corpuscle.gpu.Tensor { ptr: sq, ty, stride: [sixty_four, one], swizzle: corpuscle.layout.Swizzle { bits: 3, base: 3, shift: 3 } }
         for part in 0..2u64 {
             let p = k.tmem_at(base, warp_row, 192 + part * 32)
             let x = k.tmem_load(p, 32)
             for q in 0..4u64 {
-                let eight: Vec<cor.gpu.Val> = []
+                let eight: Vec<corpuscle.gpu.Val> = []
                 for j in 0..8u64 {
                     let v = k.select(some, x[q * 8 + j], blank)
                     eight.push(k.narrow(v, ty))

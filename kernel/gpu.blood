@@ -1,4 +1,4 @@
-namespace cor.gpu
+namespace corpuscle.gpu
 
 // Structured GPU kernels. Ops append MLIR (arith, scf, llvm, nvvm); mlir-opt lowers and folds it.
 @derive(Copy, Eq)
@@ -209,14 +209,14 @@ pub fn Kernel.store_unaligned(mut k: Kernel, p: Val, x: Val, align: u64) {
 }
 
 // A typed view of memory. Coordinates map to offsets by strides, then an optional XOR swizzle.
-pub struct Tensor { ptr: Val, ty: Ty, stride: Vec<Val>, swizzle: cor.layout.Swizzle }
-const PLAIN: cor.layout.Swizzle = cor.layout.Swizzle { bits: 0, base: 0, shift: 0 }
+pub struct Tensor { ptr: Val, ty: Ty, stride: Vec<Val>, swizzle: corpuscle.layout.Swizzle }
+const PLAIN: corpuscle.layout.Swizzle = corpuscle.layout.Swizzle { bits: 0, base: 0, shift: 0 }
 // Strides known only at launch, such as a matrix pitch.
 pub fn tensor(ptr: Val, ty: Ty, move stride: Vec<Val>) -> Tensor {
     Tensor { ptr, ty, stride: move stride, swizzle: PLAIN }
 }
 // A static layout from the algebra. Coordinates follow its flattened modes, and strides fold to constants.
-pub fn Kernel.view(mut k: Kernel, ptr: Val, ty: Ty, l: cor.layout.Layout, swizzle: cor.layout.Swizzle) -> Tensor {
+pub fn Kernel.view(mut k: Kernel, ptr: Val, ty: Ty, l: corpuscle.layout.Layout, swizzle: corpuscle.layout.Swizzle) -> Tensor {
     Tensor { ptr, ty, stride: [k.int(d) for d in l.stride.flatten()], swizzle }
 }
 pub fn Kernel.at(mut k: Kernel, t: Tensor, coord: [Val]) -> Val requires coord.len() == t.stride.len() {

@@ -1,17 +1,17 @@
-namespace cor.kernels
+namespace corpuscle.kernels
 
 // Out-of-place transpose through a shared-memory tile. a is rows x cols, b is cols x rows, both row-major.
-pub fn transpose() -> str fails { cor.layout.LayoutError } {
-    let k = cor.gpu.kernel("transpose", 256, 32, 32)
+pub fn transpose() -> str fails { corpuscle.layout.LayoutError } {
+    let k = corpuscle.gpu.kernel("transpose", 256, 32, 32)
     let a = k.param(.Global)
     let b = k.param(.Global)
     let rows = k.param(.I32)
     let cols = k.param(.I32)
     let one = k.int(1)
-    let src = cor.gpu.tensor(a, .F32, [cols, one])
-    let dst = cor.gpu.tensor(b, .F32, [rows, one])
+    let src = corpuscle.gpu.tensor(a, .F32, [cols, one])
+    let dst = corpuscle.gpu.tensor(b, .F32, [rows, one])
     let smem = k.shared(32 * 32 * 4)
-    let tile = k.view(smem, .F32, cor.layout.row_major(cor.layout.ints([32, 32]))?, cor.gpu.PLAIN)
+    let tile = k.view(smem, .F32, corpuscle.layout.row_major(corpuscle.layout.ints([32, 32]))?, corpuscle.gpu.PLAIN)
     let tid = k.tid()
     let lane = k.remi(tid, 32)
     let group = k.divi(tid, 32)
@@ -54,8 +54,8 @@ pub fn transpose() -> str fails { cor.layout.LayoutError } {
 }
 
 // Portable FP32 GEMM. Each block computes a 16x16 tile of c = a*b, one element per thread.
-pub fn gemm_fma() -> str fails { cor.layout.LayoutError } {
-    let k = cor.gpu.kernel("gemm_fma", 256, 16, 16)
+pub fn gemm_fma() -> str fails { corpuscle.layout.LayoutError } {
+    let k = corpuscle.gpu.kernel("gemm_fma", 256, 16, 16)
     let a = k.param(.Global)
     let b = k.param(.Global)
     let c = k.param(.Global)
@@ -66,14 +66,14 @@ pub fn gemm_fma() -> str fails { cor.layout.LayoutError } {
     let ldb = k.param(.I32)
     let ldc = k.param(.I32)
     let one = k.int(1)
-    let square = cor.layout.row_major(cor.layout.ints([16, 16]))?
-    let ta = cor.gpu.tensor(a, .F32, [lda, one])
-    let tb = cor.gpu.tensor(b, .F32, [ldb, one])
-    let tc = cor.gpu.tensor(c, .F32, [ldc, one])
+    let square = corpuscle.layout.row_major(corpuscle.layout.ints([16, 16]))?
+    let ta = corpuscle.gpu.tensor(a, .F32, [lda, one])
+    let tb = corpuscle.gpu.tensor(b, .F32, [ldb, one])
+    let tc = corpuscle.gpu.tensor(c, .F32, [ldc, one])
     let sa = k.shared(16 * 16 * 4)
     let sb = k.shared(16 * 16 * 4)
-    let shared_a = k.view(sa, .F32, square, cor.gpu.PLAIN)
-    let shared_b = k.view(sb, .F32, square, cor.gpu.PLAIN)
+    let shared_a = k.view(sa, .F32, square, corpuscle.gpu.PLAIN)
+    let shared_b = k.view(sb, .F32, square, corpuscle.gpu.PLAIN)
     let tid = k.tid()
     let i = k.divi(tid, 16)
     let j = k.remi(tid, 16)
@@ -128,16 +128,16 @@ pub fn gemm_fma() -> str fails { cor.layout.LayoutError } {
 }
 
 // One operand of the tensor-core pipeline: a pitched global matrix and its staged shared tile.
-struct Operand { global: cor.gpu.Tensor, tile: cor.gpu.Tensor, rows: cor.gpu.Val, cols: cor.gpu.Val, height: u64, width: u64 }
+struct Operand { global: corpuscle.gpu.Tensor, tile: corpuscle.gpu.Tensor, rows: corpuscle.gpu.Val, cols: corpuscle.gpu.Val, height: u64, width: u64 }
 
 // The copy of one block tile into a stage, made in passes of one 16-byte word per thread.
 // Elements outside the matrix become zero.
 struct Copy {
-    src: cor.gpu.Val, dst: cor.gpu.Val, jump: cor.gpu.Val, row: cor.gpu.Val, rows: cor.gpu.Val, valid: cor.gpu.Val,
-    down: u64, width: u64, passes: u64, from: cor.gpu.Ty, to: cor.gpu.Ty,
+    src: corpuscle.gpu.Val, dst: corpuscle.gpu.Val, jump: corpuscle.gpu.Val, row: corpuscle.gpu.Val, rows: corpuscle.gpu.Val, valid: corpuscle.gpu.Val,
+    down: u64, width: u64, passes: u64, from: corpuscle.gpu.Ty, to: corpuscle.gpu.Ty,
 }
 
-fn Operand.feed(x: Operand, mut k: cor.gpu.Kernel, row0: cor.gpu.Val, col0: cor.gpu.Val, slot: cor.gpu.Val) -> Copy
+fn Operand.feed(x: Operand, mut k: corpuscle.gpu.Kernel, row0: corpuscle.gpu.Val, col0: corpuscle.gpu.Val, slot: corpuscle.gpu.Val) -> Copy
     requires k.block % x.width == 0 && x.height * x.width * x.global.ty.bytes() / 16 % k.block == 0 {
     let tid = k.tid()
     let bytes = x.global.ty.bytes()
@@ -169,7 +169,7 @@ fn Operand.feed(x: Operand, mut k: cor.gpu.Kernel, row0: cor.gpu.Val, col0: cor.
 }
 
 // Each pass advances by whole swizzle periods, so the addresses advance by a constant.
-fn Copy.pass(c: Copy, mut k: cor.gpu.Kernel, i: u64) {
+fn Copy.pass(c: Copy, mut k: corpuscle.gpu.Kernel, i: u64) {
     let times = k.int(i)
     let far = k.long(times)
     let ahead = k.mul(c.jump, far)
@@ -185,7 +185,7 @@ fn Copy.pass(c: Copy, mut k: cor.gpu.Kernel, i: u64) {
 
 // Map the launch order onto column strips so blocks running together share a and b tiles in L2.
 // With clusters, the column counts clusters.
-fn l2_order(mut k: cor.gpu.Kernel, strip: u64) -> (cor.gpu.Val, cor.gpu.Val) {
+fn l2_order(mut k: corpuscle.gpu.Kernel, strip: u64) -> (corpuscle.gpu.Val, corpuscle.gpu.Val) {
     let block_x = k.block_x()
     let bx = k.divi(block_x, k.cluster)
     let by = k.block_y()
@@ -218,8 +218,8 @@ fn l2_order(mut k: cor.gpu.Kernel, strip: u64) -> (cor.gpu.Val, cor.gpu.Val) {
 }
 
 // Store two adjacent elements, or only the first at the right edge of c.
-fn store_pair(mut k: cor.gpu.Kernel, tc: cor.gpu.Tensor, row: cor.gpu.Val, col: cor.gpu.Val, next: cor.gpu.Val,
-              n: cor.gpu.Val, lo: cor.gpu.Val, hi: cor.gpu.Val) {
+fn store_pair(mut k: corpuscle.gpu.Kernel, tc: corpuscle.gpu.Tensor, row: corpuscle.gpu.Val, col: corpuscle.gpu.Val, next: corpuscle.gpu.Val,
+              n: corpuscle.gpu.Val, lo: corpuscle.gpu.Val, hi: corpuscle.gpu.Val) {
     let p = k.at(tc, [row, col])
     let both = k.lt(next, n)
     k.when(both) { mut k =>
@@ -234,15 +234,15 @@ fn store_pair(mut k: cor.gpu.Kernel, tc: cor.gpu.Tensor, row: cor.gpu.Val, col: 
 // A block's height x width share of c. scratch is shared memory for the whole tile, free once no thread
 // or copy still uses it. own_row and own_col place this warp's accumulators within the tile.
 struct Output {
-    c: cor.gpu.Tensor, m: cor.gpu.Val, n: cor.gpu.Val, row0: cor.gpu.Val, col0: cor.gpu.Val, scratch: cor.gpu.Val,
-    height: u64, width: u64, own_row: cor.gpu.Val, own_col: cor.gpu.Val,
+    c: corpuscle.gpu.Tensor, m: corpuscle.gpu.Val, n: corpuscle.gpu.Val, row0: corpuscle.gpu.Val, col0: corpuscle.gpu.Val, scratch: corpuscle.gpu.Val,
+    height: u64, width: u64, own_row: corpuscle.gpu.Val, own_col: corpuscle.gpu.Val,
 }
 
 // Store accumulators in the tensor-core register order, rounding to the element type for floats.
 // acc[m16][n8] is a 16x8 tile. A lane holds rows lane/4 and lane/4+8, columns 2*(lane%4) and the next one.
 // Storing those pairs directly touches many rows at once, so the block first gathers its tile in shared
 // memory. Each warp then writes 512 consecutive bytes at a time.
-fn store_tile(mut k: cor.gpu.Kernel, out: Output, m16: u64, n8: u64, acc: [cor.gpu.Reg]) {
+fn store_tile(mut k: corpuscle.gpu.Kernel, out: Output, m16: u64, n8: u64, acc: [corpuscle.gpu.Reg]) {
     let ty = out.c.ty
     let tid = k.tid()
     let held = k.held(out.own_row, out.own_col, n8)
@@ -250,11 +250,11 @@ fn store_tile(mut k: cor.gpu.Kernel, out: Output, m16: u64, n8: u64, acc: [cor.g
     let elements = 16 / ty.bytes()
     let base = if elements == 4 { 2u64 } else { 3 }
     let shift = if out.width / elements == 32 { 5u64 } else { 4 }
-    let tile = cor.gpu.Tensor {
-        ptr: out.scratch, ty, stride: [k.int(out.width), k.int(1)], swizzle: cor.layout.Swizzle { bits: 3, base, shift },
+    let tile = corpuscle.gpu.Tensor {
+        ptr: out.scratch, ty, stride: [k.int(out.width), k.int(1)], swizzle: corpuscle.layout.Swizzle { bits: 3, base, shift },
     }
     k.barrier()
-    if ty == cor.gpu.Ty.I32 {
+    if ty == corpuscle.gpu.Ty.I32 {
         store_interleaved(mut k, tile, held, acc)
     } else {
         for i in 0..m16 * n8 * 2 {
@@ -313,13 +313,13 @@ fn store_tile(mut k: cor.gpu.Kernel, out: Output, m16: u64, n8: u64, acc: [cor.g
 pub struct MmaPlan { height: u64, stages: u64, strip: u64, gap: u64 }
 
 // Where a lane's fragments start in stage 0, as swizzled element offsets.
-struct Fragment { a: cor.gpu.Tensor, b: cor.gpu.Tensor, a0: cor.gpu.Val, b0: cor.gpu.Val, row_step: u64 }
+struct Fragment { a: corpuscle.gpu.Tensor, b: corpuscle.gpu.Tensor, a0: corpuscle.gpu.Val, b0: corpuscle.gpu.Val, row_step: u64 }
 
 // Read the inputs of one 64x64 step from a stage, a's 16 words and then b's.
 // Moving down by 16 rows preserves the swizzle. Moving right within a row flips the same column
 // bits before or after the swizzle.
-fn Fragment.load(f: Fragment, mut k: cor.gpu.Kernel, slot: cor.gpu.Val, step: u64) -> Vec<cor.gpu.Val> {
-    let words: Vec<cor.gpu.Val> = []
+fn Fragment.load(f: Fragment, mut k: corpuscle.gpu.Kernel, slot: corpuscle.gpu.Val, step: u64) -> Vec<corpuscle.gpu.Val> {
+    let words: Vec<corpuscle.gpu.Val> = []
     let depth = 32 / f.a.ty.bytes()
     let right = k.int(step * depth)
     let place_a = k.xor(f.a0, right)
@@ -340,7 +340,7 @@ fn Fragment.load(f: Fragment, mut k: cor.gpu.Kernel, slot: cor.gpu.Val, step: u6
         let first_b = k.offset(f.b.ptr, at_b, f.b.ty)
         let p = k.offset(first_b, rows, f.b.ty)
         let b = k.ldmatrix(p, true)
-        if f.b.ty == cor.gpu.Ty.I8 {
+        if f.b.ty == corpuscle.gpu.Ty.I8 {
             for x in columns_i8(mut k, b) { words.push(x) }
         } else {
             for x in b { words.push(x) }
@@ -352,16 +352,16 @@ fn Fragment.load(f: Fragment, mut k: cor.gpu.Kernel, slot: cor.gpu.Val, step: u6
 // Tensor-core GEMM for sm_80 and later. Blocks are height x 128 x (128 bytes), and each warp computes 64x64.
 // cp.async keeps the next K tiles in flight while mma.sync consumes the current one.
 // Both input bases and row pitches must be 16-byte aligned.
-pub fn gemm_mma(ty: cor.gpu.Ty, plan: MmaPlan) -> str fails { cor.layout.LayoutError }
+pub fn gemm_mma(ty: corpuscle.gpu.Ty, plan: MmaPlan) -> str fails { corpuscle.layout.LayoutError }
     requires plan.stages >= 2 && (plan.height == 128 || plan.height == 256) {
     let stages = plan.stages
     let name = match ty { .I8 => "gemm_mma_i8", .BF16 => "gemm_mma_bf16", _ => "gemm_mma_f16" }
-    let int8 = ty == cor.gpu.Ty.I8
+    let int8 = ty == corpuscle.gpu.Ty.I8
     let tile_k = 128 / ty.bytes()
     let base = if int8 { 4u64 } else { 3 }
     let height = plan.height
     let width = 128u64
-    let k = cor.gpu.kernel(name, height, height, width)
+    let k = corpuscle.gpu.kernel(name, height, height, width)
     let a = k.param(.Global)
     let b = k.param(.Global)
     let c = k.param(.Global)
@@ -377,20 +377,20 @@ pub fn gemm_mma(ty: cor.gpu.Ty, plan: MmaPlan) -> str fails { cor.layout.LayoutE
         ldb = pitch_i8(mut k, ldb)
         ldc = pitch_i8(mut k, ldc)
     }
-    let staged_a = cor.layout.row_major(cor.layout.ints([stages, height, tile_k]))?
-    let staged_b = cor.layout.row_major(cor.layout.ints([stages, tile_k, width]))?
+    let staged_a = corpuscle.layout.row_major(corpuscle.layout.ints([stages, height, tile_k]))?
+    let staged_b = corpuscle.layout.row_major(corpuscle.layout.ints([stages, tile_k, width]))?
     // Swizzles spread the eight rows of each ldmatrix block over distinct banks.
     let sa = k.shared(stages * height * 128)
     let sb = k.shared(stages * width * 128)
     let xa = Operand {
-        global: cor.gpu.tensor(a, ty, [lda, one]), rows: m, cols: depth, height, width: tile_k,
-        tile: k.view(sa, ty, staged_a, cor.layout.Swizzle { bits: 3, base, shift: 3 }),
+        global: corpuscle.gpu.tensor(a, ty, [lda, one]), rows: m, cols: depth, height, width: tile_k,
+        tile: k.view(sa, ty, staged_a, corpuscle.layout.Swizzle { bits: 3, base, shift: 3 }),
     }
     let xb = Operand {
-        global: cor.gpu.tensor(b, ty, [ldb, one]), rows: depth, cols: n, height: tile_k, width,
-        tile: k.view(sb, ty, staged_b, cor.layout.Swizzle { bits: 3, base, shift: 4 }),
+        global: corpuscle.gpu.tensor(b, ty, [ldb, one]), rows: depth, cols: n, height: tile_k, width,
+        tile: k.view(sb, ty, staged_b, corpuscle.layout.Swizzle { bits: 3, base, shift: 4 }),
     }
-    let tc = cor.gpu.tensor(c, if int8 { cor.gpu.Ty.I32 } else { ty }, [ldc, one])
+    let tc = corpuscle.gpu.tensor(c, if int8 { corpuscle.gpu.Ty.I32 } else { ty }, [ldc, one])
     let tid = k.tid()
     let lane = k.remi(tid, 32)
     let warp = k.divi(tid, 32)
@@ -405,7 +405,7 @@ pub fn gemm_mma(ty: cor.gpu.Ty, plan: MmaPlan) -> str fails { cor.layout.LayoutE
     let tiles = k.divi(round, tile_k)
     let z = if int8 { k.int(0) } else { k.zero(.F32) }
     // acc[m16][n8][4]
-    let acc: Vec<cor.gpu.Reg> = []
+    let acc: Vec<corpuscle.gpu.Reg> = []
     for _i in 0..128u64 { acc.push(k.reg(z)) }
 
     for s in 0..stages - 1 {
@@ -443,7 +443,7 @@ pub fn gemm_mma(ty: cor.gpu.Ty, plan: MmaPlan) -> str fails { cor.layout.LayoutE
     k.barrier()
     // Fragments load one step early, so a step's multiplies hide the loads and the barrier of the next.
     // held[0..16] holds a's fragment and held[16..32] b's.
-    let held: Vec<cor.gpu.Reg> = []
+    let held: Vec<corpuscle.gpu.Reg> = []
     for x in place.load(mut k, zero, 0) { held.push(k.reg(x)) }
     let one_stage = k.int(1)
     let last = k.int(stages - 1)
@@ -469,7 +469,7 @@ pub fn gemm_mma(ty: cor.gpu.Ty, plan: MmaPlan) -> str fails { cor.layout.LayoutE
         let sent = 0u64
         let done = 0u64
         for step in 0..4u64 {
-            let now: Vec<cor.gpu.Val> = []
+            let now: Vec<corpuscle.gpu.Val> = []
             for x in held { now.push(k.get(x)) }
             if step < 3 {
                 let i = 0u64
@@ -515,13 +515,13 @@ pub fn gemm_mma(ty: cor.gpu.Ty, plan: MmaPlan) -> str fails { cor.layout.LayoutE
 }
 
 // Tensor-core ceiling: mma.sync on registers only. Each block does 256/32 * 16 * 4096 flops per iteration.
-pub fn mma_peak(ty: cor.gpu.Ty) -> str {
-    let name = if ty == cor.gpu.Ty.BF16 { "mma_peak_bf16" } else { "mma_peak_f16" }
-    let k = cor.gpu.kernel(name, 256, 1, 1)
+pub fn mma_peak(ty: corpuscle.gpu.Ty) -> str {
+    let name = if ty == corpuscle.gpu.Ty.BF16 { "mma_peak_bf16" } else { "mma_peak_f16" }
+    let k = corpuscle.gpu.kernel(name, 256, 1, 1)
     let out = k.param(.Global)
     let iters = k.param(.I32)
     let z = k.zero(.F32)
-    let acc: Vec<cor.gpu.Reg> = []
+    let acc: Vec<corpuscle.gpu.Reg> = []
     for _i in 0..64u64 { acc.push(k.reg(z)) }
     let tid = k.tid()
     let word = [tid, tid, tid, tid]
@@ -536,13 +536,13 @@ pub fn mma_peak(ty: cor.gpu.Ty) -> str {
 }
 
 // TMA ring of a Hopper block: staged tiles and, per stage, a full and an empty barrier.
-struct Ring { a: cor.gpu.Val, b: cor.gpu.Val, pipe: cor.gpu.Pipe, map_a: cor.gpu.Val, map_b: cor.gpu.Val, height: u64, panels: u64, rank: cor.gpu.Val }
+struct Ring { a: corpuscle.gpu.Val, b: corpuscle.gpu.Val, pipe: corpuscle.gpu.Pipe, map_a: corpuscle.gpu.Val, map_b: corpuscle.gpu.Val, height: u64, panels: u64, rank: corpuscle.gpu.Val }
 const PANEL: u64 = 64 * 128
 const A_TILE: u64 = 128 * 128
 
 // Fill one stage with a's height x 64 tile, in boxes of 128 rows, and b's tile of 64 rows, in
 // panels of 64 columns. In a pair both blocks signal the leader's barrier.
-fn Ring.fill(ring: Ring, mut k: cor.gpu.Kernel, t: cor.gpu.Val, row0: cor.gpu.Val, col0: cor.gpu.Val) {
+fn Ring.fill(ring: Ring, mut k: corpuscle.gpu.Kernel, t: corpuscle.gpu.Val, row0: corpuscle.gpu.Val, col0: corpuscle.gpu.Val) {
     let stage = ring.pipe.stage(mut k, t)
     let (slot, full) = (stage.slot, stage.full)
     let parts = ring.height / 128
@@ -572,9 +572,9 @@ fn Ring.fill(ring: Ring, mut k: cor.gpu.Kernel, t: cor.gpu.Val, row0: cor.gpu.Va
 // Thread 0 also refills each stage through TMA once both warpgroups release it. The 128 accumulators
 // per thread leave no register file for a separate producer warp. map_a and map_b point to CUtensorMap
 // descriptors with 128-byte swizzle and boxes of 128 rows and 64 rows by 64 columns.
-pub fn gemm_wgmma(ty: cor.gpu.Ty, stages: u64, strip: u64) -> str requires stages >= 2 && stages <= 4 {
-    let name = if ty == cor.gpu.Ty.BF16 { "gemm_wgmma_bf16" } else { "gemm_wgmma_f16" }
-    let k = cor.gpu.kernel(name, 256, 128, 256)
+pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires stages >= 2 && stages <= 4 {
+    let name = if ty == corpuscle.gpu.Ty.BF16 { "gemm_wgmma_bf16" } else { "gemm_wgmma_f16" }
+    let k = corpuscle.gpu.kernel(name, 256, 128, 256)
     let map_a = k.param(.Global)
     let map_b = k.param(.Global)
     let c = k.param(.Global)
@@ -584,7 +584,7 @@ pub fn gemm_wgmma(ty: cor.gpu.Ty, stages: u64, strip: u64) -> str requires stage
     let ldc = k.param(.I32)
     let one = k.int(1)
     let zero = k.int(0)
-    let tc = cor.gpu.tensor(c, ty, [ldc, one])
+    let tc = corpuscle.gpu.tensor(c, ty, [ldc, one])
     let ring = Ring {
         a: k.shared(stages * A_TILE), b: k.shared(stages * 4 * PANEL), pipe: k.pipe(stages), map_a, map_b, height: 128, panels: 4, rank: zero,
     }
@@ -612,7 +612,7 @@ pub fn gemm_wgmma(ty: cor.gpu.Ty, stages: u64, strip: u64) -> str requires stage
     let leader = k.eq(member, zero)
     let group_row = k.muli(group, 64)
     let z = k.zero(.F32)
-    let acc: Vec<cor.gpu.Reg> = []
+    let acc: Vec<corpuscle.gpu.Reg> = []
     for _i in 0..128u64 { acc.push(k.reg(z)) }
     k.loop_to(tiles) { mut k, t =>
         let stage = ring.pipe.stage(mut k, t)
@@ -622,8 +622,8 @@ pub fn gemm_wgmma(ty: cor.gpu.Ty, stages: u64, strip: u64) -> str requires stage
         let a_row = k.muli(group_row, 128)
         let a_base = k.add(a_slot, a_row)
         let b_base = k.muli(slot, 4 * PANEL)
-        let da: Vec<cor.gpu.Val> = []
-        let db: Vec<cor.gpu.Val> = []
+        let da: Vec<corpuscle.gpu.Val> = []
+        let db: Vec<corpuscle.gpu.Val> = []
         for s in 0..4u64 {
             // k advances along a's 128-byte rows and down b's rows.
             let a_off = k.addi(a_base, s * 32)
@@ -658,16 +658,16 @@ pub fn gemm_wgmma(ty: cor.gpu.Ty, stages: u64, strip: u64) -> str requires stage
 // height of 256 reuses each b tile and so reads a third less from L2. Takes the same arguments as
 // gemm_wgmma. With pair, two blocks in a cluster cover twice the rows. Each stages its own rows of a and
 // half the columns of b, and the first block's thread 32 issues every MMA for both.
-pub fn gemm_tcgen05(ty: cor.gpu.Ty, plan: MmaPlan, pair: bool) -> str
+pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     requires plan.stages >= 2 && plan.stages <= 4 && (plan.height == 128 || plan.height == 256) {
     let stages = plan.stages
     let parts = plan.height / 128
-    let suffix = if ty == cor.gpu.Ty.BF16 { "bf16" } else { "f16" }
+    let suffix = if ty == corpuscle.gpu.Ty.BF16 { "bf16" } else { "f16" }
     let kind = if pair { "pair_" } else { "" }
     let name = "gemm_tcgen05_$kind$suffix"
     let blocks = if pair { 2u64 } else { 1 }
     let panels = 4 / blocks
-    let k = cor.gpu.kernel(name, 128, blocks * plan.height, 256)
+    let k = corpuscle.gpu.kernel(name, 128, blocks * plan.height, 256)
     k.cluster = blocks
     let map_a = k.param(.Global)
     let map_b = k.param(.Global)
@@ -678,7 +678,7 @@ pub fn gemm_tcgen05(ty: cor.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     let ldc = k.param(.I32)
     let one = k.int(1)
     let zero = k.int(0)
-    let tc = cor.gpu.tensor(c, ty, [ldc, one])
+    let tc = corpuscle.gpu.tensor(c, ty, [ldc, one])
     let block_x = k.block_x()
     let rank = k.remi(block_x, blocks)
     let ring = Ring {
@@ -766,7 +766,7 @@ pub fn gemm_tcgen05(ty: cor.gpu.Ty, plan: MmaPlan, pair: bool) -> str
         // The load is collective, so every lane takes part even when its row is outside c.
         let p = k.tmem_at(base, warp_row, part * 32)
         let x = k.tmem_load(p, 32)
-        let out: Vec<cor.gpu.Val> = []
+        let out: Vec<corpuscle.gpu.Val> = []
         for j in 0..32u64 {
             let v = k.select(computed, x[j], blank)
             out.push(k.narrow(v, ty))

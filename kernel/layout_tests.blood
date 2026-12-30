@@ -1,4 +1,4 @@
-namespace cor.layout
+namespace corpuscle.layout
 
 priv fn nested(a: u64, b: u64, c: u64) -> IntTuple {
     tup([int(a), ints([b, c])])

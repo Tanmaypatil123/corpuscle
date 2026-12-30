@@ -1,4 +1,4 @@
-namespace cor_runtime
+namespace corpuscle_runtime
 
 fn load(path: std.ffi.CStr) -> u64 needs { Driver } fails { Problem } {
     let m: u64 = 0
