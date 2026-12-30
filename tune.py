@@ -153,7 +153,7 @@ def main():
     args = folders, name, target, opts.size, current, opts.gpu
     if opts.gpu:
         import modal
-        app = modal.App("hemoglobin-tune")
+        app = modal.App("corpuscle-tune")
         image = modal.Image.debian_slim().pip_install("numpy==2.3.5")
         image = image.add_local_file(build.ROOT / "gpu_test.py", "/root/gpu_test.py")
         remote = app.function(image=image, gpu=opts.gpu, timeout=300, max_containers=1, serialized=True)(benchmark)

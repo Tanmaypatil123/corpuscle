@@ -10,7 +10,7 @@ from pathlib import Path
 import modal
 
 ROOT = Path(__file__).resolve().parent
-app = modal.App("hemoglobin-fa4")
+app = modal.App("corpuscle-fa4")
 image = (modal.Image.debian_slim(python_version="3.12").pip_install("torch", "numpy", "einops", "packaging")
          .pip_install("flash-attn-4==4.0.0b45").add_local_file(ROOT / "gpu_test.py", "/root/gpu_test.py"))
 

@@ -6,4 +6,4 @@
 *.exp
 *.o
 *.obj
-/hg_runtime
+/cor_runtime

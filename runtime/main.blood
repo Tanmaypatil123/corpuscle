@@ -1,4 +1,4 @@
-namespace hg_runtime
+namespace cor_runtime
 enum Problem { Cuda { op: str, status: i32 }, Invalid, Allocation, Wrong { kernel: str, index: u64 } }
 
 fn check(status: i32, op: str) fails { Problem } {

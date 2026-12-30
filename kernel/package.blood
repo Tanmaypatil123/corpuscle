@@ -1,5 +1,5 @@
 Package {
-    name: "hemoglobin"
+    name: "corpuscle"
     version: "0.1.0"
-    entry: "hemoglobin.main"
+    entry: "corpuscle.main"
 }

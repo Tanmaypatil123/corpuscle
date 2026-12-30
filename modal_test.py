@@ -12,7 +12,7 @@ import modal
 import gpu_test
 
 ROOT = Path(__file__).resolve().parent
-app = modal.App("hemoglobin-test")
+app = modal.App("corpuscle-test")
 image = modal.Image.debian_slim(python_version="3.12").pip_install("numpy==2.3.5", "torch").add_local_file(ROOT / "gpu_test.py", "/root/gpu_test.py")
 
 

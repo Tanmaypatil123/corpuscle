@@ -2,17 +2,20 @@
   <img src="docs/hero.png" alt="A folded protein with glowing compute tiles at its core, turning a stream of cells into an ordered grid" width="100%">
 </p>
 
-# Hemoglobin
+# Corpuscle
+
+[![CI](https://github.com/Tanmaypatil123/corpuscle/actions/workflows/ci.yml/badge.svg)](https://github.com/Tanmaypatil123/corpuscle/actions/workflows/ci.yml)
 
 **Write NVIDIA GPU kernels in [Blood](https://blood-lang.org/), from portable loads and stores to Blackwell tensor cores.**
 
-Hemoglobin is an experimental kernel DSL inspired by NVIDIA's [CuTe DSL](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_api/cute.html). You describe where tensor elements live and which threads own them. Blood specializes the kernel as it generates it, and MLIR and LLVM lower it to PTX.
+Corpuscle is an experimental kernel DSL inspired by NVIDIA's [CuTe DSL](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_api/cute.html). You describe where tensor elements live and which threads own them. Blood specializes the kernel as it generates it, and MLIR and LLVM lower it to PTX.
 
 - **Fast:** BF16 matrix multiplies reach 88–93% of cuBLAS on L4, A100, H100 and B200.
 - **Built for each generation:** `mma.sync` on Ampere and Ada, WGMMA on Hopper, tcgen05 with two-block clusters on Blackwell.
 - **Tested:** every kernel is checked against a reference on each GPU it targets, from the RTX 3060 to the B200.
+- **Easy to install:** a 0.4 MB wheel runs the kernels with only an NVIDIA driver. To build them, one command fetches the whole toolchain.
 
-[Quick start](#quick-start) · [Kernels](#kernels) · [From CuTe to Hemoglobin](#from-cute-to-hemoglobin) · [Limits](#limits) · [Benchmarks](docs/benchmarks.md) · [Design notes](docs/design.md)
+[Quick start](#quick-start) · [Kernels](#kernels) · [From CuTe to Corpuscle](#from-cute-to-corpuscle) · [Limits](#limits) · [Benchmarks](docs/benchmarks.md) · [Design notes](docs/design.md)
 
 ## Results
 
@@ -35,8 +38,8 @@ The core of a tiled transpose, from [tensor.blood](kernel/tensor.blood). Each bl
 
 ```blood
 let input = local_tile(mut k, src, tile, [by, bx])?
-let normal = make_tensor(mut k, smem, .F32, hg.layout.row_major(shape)?, hg.gpu.PLAIN)?
-let transposed = make_tensor(mut k, smem, .F32, hg.layout.col_major(shape)?, hg.gpu.PLAIN)?
+let normal = make_tensor(mut k, smem, .F32, cor.layout.row_major(shape)?, cor.gpu.PLAIN)?
+let transposed = make_tensor(mut k, smem, .F32, cor.layout.col_major(shape)?, cor.gpu.PLAIN)?
 
 let load = local_partition(mut k, input, threads, tid)?
 let stage = local_partition(mut k, normal, threads, tid)?
@@ -56,60 +59,81 @@ flowchart LR
 
 ## Quick start
 
-What to install depends on what you want to do.
+You don't need to install LLVM, MLIR or the CUDA toolkit.
 
 | Goal | You need |
 | --- | --- |
-| Run kernels someone else built | An NVIDIA driver, Python and NumPy |
-| Build or change kernels | Also Blood 0.0.26, MLIR and LLVM 23.1.8 with NVPTX, and `ptxas` from CUDA 13.1 |
-| Build the native Blood launcher | Also `cuda.lib` from the CUDA toolkit and Visual Studio C++ Build Tools |
-| Test on cloud GPUs | Also the `modal` package and an account |
+| [Run the kernels](#run-the-kernels) | Python 3.10+, and an NVIDIA GPU with its driver |
+| [Build or change kernels](#build-or-change-kernels) | [pixi](https://pixi.sh), and a C compiler for Blood to link with. No GPU |
 
-### Run prebuilt kernels
+### Run the kernels
 
-`python build_kernels.py --package` writes `build/kernels.zip`, about 0.4 MB, with the compiled kernels for every GPU generation and the test program. Unpack it on any machine with a supported GPU and run this in the folder.
+Install the wheel from the [latest release](https://github.com/Tanmaypatil123/corpuscle/releases). It holds compiled kernels for every GPU generation, and the same file works on Windows and Linux.
 
-```powershell
-python gpu_test.py kernels
+```sh
+pip install https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.1.0/corpuscle-0.1.0-py3-none-any.whl
+corpuscle list    # every kernel and its GPU targets
+corpuscle test    # check and time the ones your GPU supports
 ```
 
-### Build them yourself
+Launch one from Python:
 
-Put the tools on PATH. On the development Windows machine, this does it.
+```python
+import numpy as np
+from corpuscle import KERNELS
+from corpuscle.gpu_test import Cuda, Kernel
 
-```powershell
-. "$HOME\Documents\Codex\hg23\Activate.ps1"
+cuda = Cuda()
+transpose = Kernel(cuda, KERNELS, "transpose", f"sm_{cuda.sm}")
+
+rows, cols = 1000, 3000
+x = np.random.rand(rows, cols).astype(np.float32)
+src, dst = cuda.upload(x), cuda.upload(np.empty((cols, rows), np.float32))
+
+# One block per 32 x 32 tile.
+transpose.launch(((cols + 31) // 32, (rows + 31) // 32), src, dst, rows, cols)
+y = cuda.download(dst, np.empty((cols, rows), np.float32))
+assert (y == x.T).all()
 ```
 
-Build every kernel, then test the ones your GPU supports.
+[gpu_test.py](gpu_test.py) shows the arguments of every other kernel.
 
-```powershell
-python build_kernels.py
-python gpu_test.py build/kernels
+### Build or change kernels
+
+Install [pixi](https://pixi.sh), then run this in the repository:
+
+```sh
+pixi run check    # type-check and test the DSL
+pixi run build    # compile every kernel into build/kernels
+pixi run test     # test them on your GPU
 ```
 
-Check the DSL itself, without a GPU.
+The first run downloads Blood, MLIR, LLVM and `ptxas` into the repository folder, at the versions pinned in [get_blood.py](get_blood.py) and [pixi.lock](pixi.lock). Nothing is installed system-wide. Delete `.pixi` and `.toolchain` to remove it all.
 
-```powershell
-Push-Location kernel
-blood check
-blood test
-Pop-Location
+| Platform | Builds | Also needs |
+| --- | --- | --- |
+| Linux x86-64 and arm64, glibc 2.27+ | Everything | Clang 16+ |
+| Windows 10/11 x86-64 | Everything | LLVM's Clang, Visual Studio C++ Build Tools, and 6 GB of disk space |
+| macOS 15+ on Apple Silicon | PTX only, with `pixi run build --ptx-only` | Xcode Command Line Tools |
+
+NVIDIA has no `ptxas` or driver for macOS, so a Mac can develop kernels but not assemble or run them.
+
+For any other script here, such as the original vector-add example, use `pixi run python`:
+
+```sh
+pixi run python bench.py --all-targets
 ```
 
-Run the original vector-add example. `--compile-only` assembles all six targets without a GPU.
-
-```powershell
-python bench.py --all-targets
-```
+`bench.py --compile-only` skips the GPU. The [native Blood launcher](docs/benchmarks.md#native-blood-vs-python-launch-overhead) also needs `cuda.lib` from the CUDA toolkit.
 
 <details>
 <summary><b>Test on cloud GPUs with Modal</b></summary>
 
-This needs the `modal` package and starts billed GPU containers.
+This needs a [Modal](https://modal.com) account and starts billed GPU containers. Build the kernels first.
 
-```powershell
-$env:MODAL_PROFILE = "your-profile"
+```sh
+pip install modal numpy
+export MODAL_PROFILE=your-profile    # PowerShell: $env:MODAL_PROFILE = "your-profile"
 python modal_test.py --folders build/kernels --gpus T4 L4 A100 H100 B200
 ```
 
@@ -118,11 +142,11 @@ python modal_test.py --folders build/kernels --gpus T4 L4 A100 H100 B200
 <details>
 <summary><b>Tune a GEMM for a GPU</b></summary>
 
-`tune.py` searches for a GEMM's block height, stages, launch order and copy spacing. It interleaves the candidates, drops slow ones early, checks the winner's results and prints the line for `build_kernels.py`. With `--gpu` it starts a billed Modal container.
+`tune.py` searches for a GEMM's block height, stages, launch order and copy spacing. It interleaves the candidates, drops slow ones early, checks the winner's results and prints the line for `build_kernels.py`. With `--gpu` it starts a billed Modal container and needs the `modal` package.
 
-```powershell
-python tune.py gemm_mma_f16 sm_86 --local
-python tune.py gemm_mma_f16 sm_80 --gpu A100
+```sh
+pixi run python tune.py gemm_mma_f16 sm_86 --local
+pixi run python tune.py gemm_mma_f16 sm_80 --gpu A100
 ```
 
 </details>
@@ -138,7 +162,7 @@ python tune.py gemm_mma_f16 sm_80 --gpu A100
 | `gemm_wgmma_f16`, `gemm_wgmma_bf16` | sm_90a | Warpgroup MMA, TMA copies, mbarrier ring |
 | `gemm_tcgen05_f16`, `gemm_tcgen05_bf16` | sm_100a | tcgen05 MMA, tensor memory, TMA copies, mbarrier ring |
 | `gemm_tcgen05_pair_f16`, `gemm_tcgen05_pair_bf16` | sm_100a | The same with two-block clusters, where one block issues MMAs for both |
-| `transpose_views` | sm_75 and later | `transpose` written with `hg.tensor` views, without address arithmetic |
+| `transpose_views` | sm_75 and later | `transpose` written with `cor.tensor` views, without address arithmetic |
 | `softmax` | sm_75 and later | `exp2`, warp-wide shuffles and reductions |
 | `transpose16` | sm_90 and later | `ldmatrix` and `stmatrix` |
 | `chain_wgmma_f16`, `chain_wgmma_bf16` | sm_90a | (q·kᵀ)·v, with the inner product fed from registers. TMA loads and stores, one feeding warpgroup |
@@ -147,12 +171,12 @@ python tune.py gemm_mma_f16 sm_80 --gpu A100
 
 The chain kernels are attention without the softmax. They exist to test those pieces with exact integer inputs, and have not been tuned or timed.
 
-## From CuTe to Hemoglobin
+## From CuTe to Corpuscle
 
 | CuTe idea | Here |
 | --- | --- |
-| Layout algebra | [hg.layout](kernel/layout.blood): compose, complement, divide, product, inverse, slice |
-| Tensors, `local_tile`, `local_partition`, identity tensor | [hg.tensor](kernel/tensor.blood): `View`, with the coordinates of each element carried along |
+| Layout algebra | [cor.layout](kernel/layout.blood): compose, complement, divide, product, inverse, slice |
+| Tensors, `local_tile`, `local_partition`, identity tensor | [cor.tensor](kernel/tensor.blood): `View`, with the coordinates of each element carried along |
 | Register fragments, `copy`, predicates | `Fragment`, `copy_elements`, `copy_if`, `predicates` |
 | MMA accumulator partition | `Kernel.held` in [ops.blood](kernel/ops.blood) gives the row and column of each accumulator |
 | Producer and consumer barriers | `Pipe` and `Stage`: `acquire`, `ready`, `release` |
@@ -168,6 +192,8 @@ The chain kernels are attention without the softmax. They exist to test those pi
 | [kernel/int8.blood](kernel/int8.blood), [attention.blood](kernel/attention.blood) | INT8 operands and results, and FlashAttention-4 |
 | [runtime/](runtime/main.blood) | Native Blood launcher with streams and general argument lists |
 | [build_kernels.py](build_kernels.py), [gpu_test.py](gpu_test.py), [modal_test.py](modal_test.py), [tune.py](tune.py), [fa4_compare.py](fa4_compare.py) | Build, test, tune, and compare with the FA4 authors' kernel |
+| [corpuscle/](corpuscle/__main__.py), [pyproject.toml](pyproject.toml) | The Python wheel and its command |
+| [pixi.toml](pixi.toml), [get_blood.py](get_blood.py), [ci.yml](.github/workflows/ci.yml) | Toolchain, and the CI that builds, packages and releases |
 | [docs/](docs/benchmarks.md) | [Benchmarks](docs/benchmarks.md) and [design notes](docs/design.md) |
 
 ## Limits
@@ -180,6 +206,10 @@ The chain kernels are attention without the softmax. They exist to test those pi
 - `fa4` only computes the forward pass, with head dimension 128 and scale 1/√128. Dropout, other masks, grouped heads and gradients are missing, and q·k must stay within 2²⁵. In our measurements it is 4% to 19% slower than the authors' kernel from 8,192 tokens up.
 - Results whose rows are not 16-byte aligned are stored more slowly.
 
+## Releasing
+
+CI checks and compiles every kernel on Linux, Windows and macOS, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, set the version in [pyproject.toml](pyproject.toml) and push the matching tag, such as `v0.1.0`.
+
 ## Roadmap
 
 - [x] Layout algebra, tensor views, register fragments and guarded copies
@@ -191,5 +221,6 @@ The chain kernels are attention without the softmax. They exist to test those pi
 - [x] Runtime with general argument lists and streams, and a startup benchmark
 - [x] Vector addition on five Modal GPUs
 - [x] INT8 matrix multiplication
+- [x] One-command toolchain, and a wheel that needs no compiler
 - [ ] Bring the FlashAttention-4 kernel level with the authors' on long sequences.
 - [ ] Add FP8 matrix multiplication for Hopper and Blackwell.
