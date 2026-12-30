@@ -257,3 +257,7 @@ CI checks and compiles every kernel on Linux and Windows, then installs the whee
 - [x] One-command toolchain, and a wheel that needs no compiler
 - [ ] Bring the FlashAttention-4 kernel level with the authors' on long sequences.
 - [ ] Add FP8 matrix multiplication for Hopper and Blackwell.
+
+## License
+
+[MIT](LICENSE)
