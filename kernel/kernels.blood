@@ -636,16 +636,25 @@ pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires
         k.wgmma_fence()
         k.wgmma(ty, da, db, acc)
         k.wgmma_commit()
-        k.wgmma_wait(0)
-        k.when(leader) { mut k => stage.release(mut k) }
-        let ahead = k.addi(t, stages)
-        let more = k.lt(ahead, tiles)
-        let refill = k.and(driver, more)
-        k.when(refill) { mut k =>
-            k.mbar_wait(stage.empty, stage.parity)
-            ring.fill(mut k, ahead, row0, col0)
+        // The multiplies on tile t stay in flight, so the tensor cores never drain between tiles. Every
+        // group before them has finished, so only the stage of tile t - 1 is free for tile t + stages - 1.
+        k.wgmma_wait(1)
+        let started = k.lt(zero, t)
+        k.when(started) { mut k =>
+            let before = k.sub(t, one)
+            let past = ring.pipe.stage(mut k, before)
+            k.when(leader) { mut k => past.release(mut k) }
+            let ahead = k.addi(t, stages - 1)
+            let more = k.lt(ahead, tiles)
+            let refill = k.and(driver, more)
+            k.when(refill) { mut k =>
+                k.mbar_wait(past.empty, past.parity)
+                ring.fill(mut k, ahead, row0, col0)
+            }
         }
     }
+    // The accumulators, and the staged tile that the output reuses, belong to the last tile until here.
+    k.wgmma_wait(0)
     let warp_row = k.muli(warp, 16)
     let own_row = k.add(group_row, warp_row)
     let out = Output { c: tc, m, n, row0, col0, scratch: ring.a, height: 128, width: 256, own_row, own_col: zero }
