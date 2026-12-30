@@ -74,11 +74,13 @@ class Cuda:
         return p
 
     def tensor_map(self, p, kind, rows, cols, pitch, box_rows):
-        """Encode a TMA view of a pitched matrix: box_rows x 64 boxes, 128-byte swizzle, zero fill outside."""
+        """Encode a TMA view of a pitched matrix: boxes of box_rows x 128 bytes, 128-byte swizzle, zero fill outside."""
         raw = (c.c_uint64 * 24)()
         aligned = (c.addressof(raw) + 63) // 64 * 64
-        self("cuTensorMapEncodeTiled", c.c_void_p(aligned), {"f16": 6, "bf16": 9}[kind], 2, p,
-             (c.c_uint64 * 2)(cols, rows), (c.c_uint64 * 1)(pitch * 2), (c.c_uint32 * 2)(64, box_rows),
+        # TMA copies E4M3 as CU_TENSOR_MAP_DATA_TYPE_UINT8.
+        size = 1 if kind == "fp8" else 2
+        self("cuTensorMapEncodeTiled", c.c_void_p(aligned), {"fp8": 0, "f16": 6, "bf16": 9}[kind], 2, p,
+             (c.c_uint64 * 2)(cols, rows), (c.c_uint64 * 1)(pitch * size), (c.c_uint32 * 2)(128 // size, box_rows),
              (c.c_uint32 * 2)(1, 1), 0, 3, 3, 0)
         return self.upload(np.frombuffer(c.string_at(aligned, 128), np.uint8))
 
@@ -133,6 +135,13 @@ def up(x, n):
 
 
 def encode(x, kind):
+    if kind == "fp8":
+        # E4M3 satfinite. Round in units of the last bit, fixed at 2^-9 for subnormals.
+        mag = np.minimum(np.abs(np.asarray(x, dtype=np.float64)), 448)
+        exponent = np.frexp(np.maximum(mag, 2**-6))[1] - 1
+        units = np.rint(np.ldexp(mag, 3 - exponent))
+        bits = np.where(np.isnan(mag), 127, (exponent + 6) * 8 + units)
+        return bits.astype(np.uint8) | (np.signbit(x).astype(np.uint8) << 7)
     if kind == "bf16":  # Round to nearest, ties to even.
         u = x.astype(np.float32).view(np.uint32)
         return ((u + 0x7FFF + (u >> 16 & 1)) >> 16).astype(np.uint16)
@@ -140,7 +149,28 @@ def encode(x, kind):
 
 
 def decode(x, kind):
+    if kind == "fp8":
+        exponent = ((x >> 3) & 15).astype(np.int32)
+        mantissa = (x & 7) + 8 * (exponent != 0)
+        mag = np.ldexp(mantissa.astype(np.float32), np.maximum(exponent, 1) - 10)
+        mag = np.where((x & 127) == 127, np.float32(np.nan), mag)
+        return np.where(x & 128, -mag, mag)
     return (x.astype(np.uint32) << 16).view(np.float32) if kind == "bf16" else x.astype(np.float32)
+
+
+def test_e4m3():
+    codes = np.arange(256, dtype=np.uint8)
+    values = decode(codes, "fp8")
+    np.testing.assert_array_equal(encode(values, "fp8"), codes)
+    np.testing.assert_array_equal(values[[1, 7, 8, 56, 126, 127, 184]], [2**-9, 7 * 2**-9, 2**-6, 1, 448, np.nan, -1])
+    # Every midpoint rounds to the even code, including across exponent boundaries.
+    mid = (values[:126] + values[1:127]) / 2
+    np.testing.assert_array_equal(encode(mid, "fp8"), codes[:126] + (codes[:126] & 1))
+    np.testing.assert_array_equal(encode(np.array([-0., -500, np.inf, -np.inf]), "fp8"), [128, 254, 126, 254])
+
+
+def gemm_output(kind):
+    return "bf16" if kind == "fp8" else kind
 
 
 def pitched(x, pitch, kind):
@@ -215,18 +245,20 @@ def i8_matrices(rng, m, n, k):
 
 
 class Gemm:
-    """Launch c = a @ b through whichever interface the kernel has. a, b and out are arrays or device pointers."""
+    """Launch c = a @ b through whichever interface the kernel has. FP8 takes prepacked b (n x k) and writes BF16."""
 
     def __init__(self, cuda, kernel, kind, m, n, k, lda, ldb, ldc, a, b, out, grid_rows=65535):
         self.cuda, self.kernel, self.out, self.owned, self.calls = cuda, kernel, out, [], []
         pa, pb, self.pc = [x if isinstance(x, c.c_void_p) else self.own(cuda.upload(x)) for x in (a, b, out)]
         if 0 in (m, n):
             return
-        size = {"i8": 1, "f32": 4}.get(kind, 2)
-        out_size = 4 if kind == "i8" else size
+        size = {"i8": 1, "fp8": 1, "f32": 4}.get(kind, 2)
+        out_size = 4 if kind in ("i8", "f32") else 2
         tile_m, tile_n = kernel.tile_m, kernel.tile_n
         # A TMA view cannot be empty. With k = 0 the kernel never reads it.
-        map_b = self.own(cuda.tensor_map(pb, kind, max(k, 1), n, ldb, 64)) if kernel.tma else None
+        if kernel.tma:
+            dims = (n, max(k, 1)) if kind == "fp8" else (max(k, 1), n)
+            map_b = self.own(cuda.tensor_map(pb, kind, *dims, ldb, 64))
         # CUDA allows 65535 blocks in y, so tall matrices take several launches.
         for row in range(0, m, grid_rows * tile_m):
             rows = min(m - row, grid_rows * tile_m)
@@ -258,9 +290,11 @@ class Gemm:
 def multiply(cuda, kernel, kind, a, b, pad=5, **opts):
     """Run one case with poisoned inputs and a guarded output. An odd pad leaves output rows unaligned."""
     (m, k), n = a.shape, b.shape[1]
-    word = 16 if kind == "i8" else 8
-    lda, ldb, ldc = up(k, word) * word + word, up(n, word) * word + 2 * word, n + pad
-    out = guarded(m, ldc, np.int32 if kind == "i8" else encode(np.zeros(1), kind).dtype)
+    if kind == "fp8":
+        b = b.T
+    word = 16 if kind in ("i8", "fp8") else 8
+    lda, ldb, ldc = up(k, word) * word + word, up(b.shape[1], word) * word + 2 * word, n + pad
+    out = guarded(m, ldc, np.int32 if kind == "i8" else encode(np.zeros(1), gemm_output(kind)).dtype)
     g = Gemm(cuda, kernel, kind, m, n, k, lda, ldb, ldc, pitched(a, lda, kind), pitched(b, ldb, kind), out, **opts)
     try:
         return g.result()
@@ -282,22 +316,25 @@ def small_ints(rng, kind, m, n, k):
 def large_gemm(cuda, kernel, kind):
     """Element offsets past 2^31 in c, then in a. Only the rows beyond the limit are checked."""
     m, n, k, pitch, first = 32777, 8, 8, 65536, 32760
-    a, b = small_ints(np.random.default_rng(5), kind, m, n, k)
-    want = encode(a @ b, kind)
+    a, b = small_ints(np.random.default_rng(5), gemm_output(kind), m, n, k)
+    want = encode(a @ b, gemm_output(kind))
+    ldb = 32 if kind == "fp8" else 24
+    pb = pitched(b.T if kind == "fp8" else b, ldb, kind)
     row = pitch * want.itemsize
     big = cuda.filled(m * row)
     if not big:
         return "skipped: memory"
     tail = shifted(big, first * row)
     try:
-        g = Gemm(cuda, kernel, kind, m, n, k, 16, 24, pitch, pitched(a, 16, kind), pitched(b, 24, kind), big)
+        g = Gemm(cuda, kernel, kind, m, n, k, 16, ldb, pitch, pitched(a, 16, kind), pb, big)
         g.launch()
         got = cuda.download(tail, np.empty((m - first, pitch), want.dtype))
         g.close()
         check(got, want[first:], f"gemm {kind} large c")
         rows = pitched(a[first:], pitch, kind)
+        tail = shifted(big, first * rows.strides[0])
         cuda("cuMemcpyHtoD_v2", tail, c.c_void_p(rows.ctypes.data), c.c_size_t(rows.nbytes))
-        g = Gemm(cuda, kernel, kind, m, n, k, pitch, 24, n + 5, big, pitched(b, 24, kind), guarded(m, n + 5, want.dtype))
+        g = Gemm(cuda, kernel, kind, m, n, k, pitch, ldb, n + 5, big, pb, guarded(m, n + 5, want.dtype))
         got = g.result()
         g.close()
         check(got[first:], want[first:], f"gemm {kind} large a")
@@ -307,20 +344,27 @@ def large_gemm(cuda, kernel, kind):
 
 
 def wide_pitch(cuda, kernel, kind):
-    """Rows so far apart that 16 or 32 of them pass 2^31 elements, first in a and then in b."""
-    size = 4 if kind == "f32" else 2
+    """Rows spaced to cross 2^31 elements, first in a and then in b."""
+    size = {"fp8": 1, "f32": 4}.get(kind, 2)
     row, rows, other = 2**28 // size, 33, 8
     big = cuda.filled(rows * row * size)
     if not big:
         return "skipped: memory"
     try:
-        for name, m, n, k in (("a", rows, other, other), ("b", other, other, rows)):
-            a, b = small_ints(np.random.default_rng(6), kind, m, n, k)
-            want, far = encode(a @ b, kind), encode(a if name == "a" else b, kind)
+        b_shape = (other, rows, other) if kind == "fp8" else (other, other, rows)
+        for name, m, n, k in (("a", rows, other, other), ("b", *b_shape)):
+            a, b = small_ints(np.random.default_rng(6), gemm_output(kind), m, n, k)
+            want = encode(a @ b, gemm_output(kind))
+            if kind == "fp8":
+                b = b.T
+            far = encode(a if name == "a" else b, kind)
             for i in range(rows):
                 line = np.ascontiguousarray(far[i])
                 cuda("cuMemcpyHtoD_v2", shifted(big, i * row * size), c.c_void_p(line.ctypes.data), c.c_size_t(line.nbytes))
-            lda, ldb = (row, 24) if name == "a" else (up(k, 8) * 8, row)
+            if kind == "fp8":
+                lda, ldb = (row, 32) if name == "a" else (16, row)
+            else:
+                lda, ldb = (row, 24) if name == "a" else (up(k, 8) * 8, row)
             pa, pb = (big, pitched(b, ldb, kind)) if name == "a" else (pitched(a, lda, kind), big)
             g = Gemm(cuda, kernel, kind, m, n, k, lda, ldb, n + 5, pa, pb, guarded(m, n + 5, want.dtype))
             got = g.result()
@@ -338,7 +382,11 @@ GEMM_SHAPES = [(1, 1, 1), (16, 16, 16), (17, 5, 9), (128, 128, 64), (129, 127, 6
 
 def test_gemm(cuda, kernel, kind, bench):
     rng = np.random.default_rng(11)
+    output = gemm_output(kind)
     shapes = GEMM_SHAPES
+    if kind == "fp8":
+        test_e4m3()
+        shapes = shapes + [(256, 256, 128), (513, 257, 129)]
     failures = []
 
     def case(label, test):
@@ -348,13 +396,19 @@ def test_gemm(cuda, kernel, kind, bench):
             failures.append(str(e))
 
     for m, n, k in shapes:
-        a, b = small_ints(rng, kind, m, n, k)
+        a, b = small_ints(rng, output, m, n, k)
         opts = {1100: dict(grid_rows=2), 600: dict(pad=8)}.get(m, {})
         label = f"gemm {kind} {m}x{n}x{k}"
-        case(label, lambda: check(multiply(cuda, kernel, kind, a, b, **opts), encode(a @ b, kind), label))
+        case(label, lambda: check(multiply(cuda, kernel, kind, a, b, **opts), encode(a @ b, output), label))
     # With k = 1 every product is exact in FP32, or rounded once for FP32, so rounding is checked bit for bit.
     a, b = [decode(encode(rng.uniform(1, 2, shape) * rng.choice([-1, 1], shape), kind), kind) for shape in ((150, 1), (1, 270))]
-    case("rounding", lambda: check(multiply(cuda, kernel, kind, a, b), encode(a * b, kind), f"gemm {kind} rounding"))
+    case("rounding", lambda: check(multiply(cuda, kernel, kind, a, b), encode(a * b, output), f"gemm {kind} rounding"))
+    if kind == "fp8":
+        # 257 and 259 round in opposite directions at the BF16 store.
+        a = np.ones((1, 259))
+        b = np.ones((259, 2))
+        b[-2:, 0] = 0
+        case("ties", lambda: check(multiply(cuda, kernel, kind, a, b), encode(a @ b, output), "gemm fp8 ties"))
     # Random reals against a float64 reference.
     m = n = k = 512
     a, b = [decode(encode(x, kind), kind) for x in rng.standard_normal((2, m, k), dtype=np.float32)]
@@ -362,8 +416,8 @@ def test_gemm(cuda, kernel, kind, bench):
     case("guards", lambda: check_guards(out, m, n, f"gemm {kind} random"))
     # Elementwise FP32 accumulation bound plus one rounding to the output type. Unwritten guards fail it.
     ref = a.astype(np.float64) @ b.astype(np.float64)
-    err = float((np.abs(decode(out[:m, :n], kind) - ref) / (np.abs(a).astype(np.float64) @ np.abs(b))).max())
-    limit = (k + 1) * 2**-24 + {"f32": 0, "f16": 2**-11, "bf16": 2**-8}[kind]
+    err = float((np.abs(decode(out[:m, :n], output) - ref) / (np.abs(a).astype(np.float64) @ np.abs(b))).max())
+    limit = (k + 1) * 2**-24 + {"f32": 0, "f16": 2**-11, "bf16": 2**-8}[output]
     if not err <= limit:
         failures.append(f"gemm {kind} scaled error {err} over {limit}")
     large = case("large", lambda: large_gemm(cuda, kernel, kind))
@@ -371,11 +425,12 @@ def test_gemm(cuda, kernel, kind, bench):
     if failures:
         raise AssertionError("; ".join(failures))
     s = bench
-    zero = encode(np.zeros((s, s)), kind)
-    g = Gemm(cuda, kernel, kind, s, s, s, s, s, s, zero, zero, zero)
+    zero = np.zeros((s, s), encode(np.zeros(1), kind).dtype)
+    result = np.zeros((s, s), np.uint16) if kind == "fp8" else zero
+    g = Gemm(cuda, kernel, kind, s, s, s, s, s, s, zero, zero, result)
     us = kernel.time_us(*g.calls[0])
     g.close()
-    return dict(cases=len(shapes) + 2, large=large, wide=wide, scaled_error=err, size=f"{s}^3", us=us, TFLOPs=2 * s**3 / us / 1e6)
+    return dict(cases=len(shapes) + 2 + int(kind == "fp8"), large=large, wide=wide, scaled_error=err, size=f"{s}^3", us=us, TFLOPs=2 * s**3 / us / 1e6)
 
 
 def large_i8(cuda, kernel, which, rows, pitch):
@@ -623,10 +678,13 @@ TESTS = {
     "gemm_mma_bf16": (80, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
     "gemm_wgmma_f16": (90, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
     "gemm_wgmma_bf16": (90, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
+    "gemm_wgmma_fp8": (90, lambda c_, k: test_gemm(c_, k, "fp8", 8192)),
     "gemm_tcgen05_f16": (100, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
     "gemm_tcgen05_bf16": (100, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
+    "gemm_tcgen05_fp8": (100, lambda c_, k: test_gemm(c_, k, "fp8", 8192)),
     "gemm_tcgen05_pair_f16": (100, lambda c_, k: test_gemm(c_, k, "f16", 8192)),
     "gemm_tcgen05_pair_bf16": (100, lambda c_, k: test_gemm(c_, k, "bf16", 8192)),
+    "gemm_tcgen05_pair_fp8": (100, lambda c_, k: test_gemm(c_, k, "fp8", 8192)),
 }
 
 

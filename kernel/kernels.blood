@@ -659,12 +659,15 @@ pub fn mma_peak(ty: corpuscle.gpu.Ty) -> str {
 }
 
 // TMA ring of a Hopper block: staged tiles and, per stage, a full and an empty barrier.
-struct Ring { a: corpuscle.gpu.Val, b: corpuscle.gpu.Val, pipe: corpuscle.gpu.Pipe, map_a: corpuscle.gpu.Val, map_b: corpuscle.gpu.Val, height: u64, panels: u64, rank: corpuscle.gpu.Val }
+struct Ring {
+    a: corpuscle.gpu.Val, b: corpuscle.gpu.Val, pipe: corpuscle.gpu.Pipe, map_a: corpuscle.gpu.Val, map_b: corpuscle.gpu.Val,
+    height: u64, panels: u64, tile_k: u64, rank: corpuscle.gpu.Val,
+}
 const PANEL: u64 = 64 * 128
 const A_TILE: u64 = 128 * 128
 
-// Fill one stage with a's height x 64 tile, in boxes of 128 rows, and b's tile of 64 rows, in
-// panels of 64 columns. In a pair both blocks signal the leader's barrier.
+// Each box has 128-byte rows, 128 for a and 64 for b. FP8 needs both operands
+// K-major, so b is stored as n x k. A pair signals the leader's barrier.
 fn Ring.fill(ring: Ring, mut k: corpuscle.gpu.Kernel, t: corpuscle.gpu.Val, row0: corpuscle.gpu.Val, col0: corpuscle.gpu.Val) {
     let stage = ring.pipe.stage(mut k, t)
     let (slot, full) = (stage.slot, stage.full)
@@ -674,7 +677,7 @@ fn Ring.fill(ring: Ring, mut k: corpuscle.gpu.Kernel, t: corpuscle.gpu.Val, row0
     let bytes = k.cluster * (parts * A_TILE + ring.panels * PANEL)
     k.when(leader) { mut k => k.mbar_expect(full, bytes) }
     let ready = if k.cluster > 1 { k.leader_bar(full) } else { full }
-    let k0 = k.muli(t, 64)
+    let k0 = k.muli(t, ring.tile_k)
     let a_slot = k.muli(slot, parts * A_TILE)
     for p in 0..parts {
         let a_off = k.addi(a_slot, p * A_TILE)
@@ -687,16 +690,36 @@ fn Ring.fill(ring: Ring, mut k: corpuscle.gpu.Kernel, t: corpuscle.gpu.Val, row0
         let b_off = k.addi(slot_off, p * PANEL)
         let db = k.offset(ring.b, b_off, .I8)
         let x = k.addi(col0, p * 64)
-        k.tma_load(db, ring.map_b, [x, k0], ready)
+        if ring.tile_k == 128 {
+            k.tma_load(db, ring.map_b, [k0, x], ready)
+        } else {
+            k.tma_load(db, ring.map_b, [x, k0], ready)
+        }
     }
 }
 
-// Hopper GEMM for sm_90a. Blocks are 128 x 256 x 64, and each of two warpgroups computes 64 x 256.
+// K-major b advances within each row like a. N-major b steps down 16 rows at a time.
+fn Ring.b_step(ring: Ring, mut k: corpuscle.gpu.Kernel, base: corpuscle.gpu.Val, s: u64) -> (corpuscle.gpu.Val, u64) {
+    let along = ring.tile_k == 128
+    let off = k.addi(base, if along { s * 32 } else { s * 16 * 128 })
+    (k.offset(ring.b, off, .I8), if along { 16 } else { PANEL })
+}
+
+fn gemm_suffix(ty: corpuscle.gpu.Ty) -> str {
+    match ty { .E4M3 => "fp8", .BF16 => "bf16", _ => "f16" }
+}
+
+// Round FP32 accumulators once to BF16 for FP8. Both epilogues pack eight 16-bit results per store.
+fn gemm_output(ty: corpuscle.gpu.Ty) -> corpuscle.gpu.Ty {
+    if ty == corpuscle.gpu.Ty.E4M3 { .BF16 } else { ty }
+}
+
+// Hopper GEMM for sm_90a. Blocks are 128 x 256 x (128 bytes), and each of two warpgroups computes 64 x 256.
 // Thread 0 also refills each stage through TMA once both warpgroups release it. The 128 accumulators
 // per thread leave no register file for a separate producer warp. map_a and map_b point to CUtensorMap
-// descriptors with 128-byte swizzle and boxes of 128 rows and 64 rows by 64 columns.
+// descriptors with 128-byte swizzle.
 pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires stages >= 2 && stages <= 4 {
-    let name = if ty == corpuscle.gpu.Ty.BF16 { "gemm_wgmma_bf16" } else { "gemm_wgmma_f16" }
+    let name = "gemm_wgmma_${gemm_suffix(ty)}"
     let k = corpuscle.gpu.kernel(name, 256, 128, 256)
     let map_a = k.param(.Global)
     let map_b = k.param(.Global)
@@ -707,16 +730,18 @@ pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires
     let ldc = k.param(.I32)
     let one = k.int(1)
     let zero = k.int(0)
-    let tc = corpuscle.gpu.tensor(c, ty, [ldc, one])
+    let fp8 = ty == corpuscle.gpu.Ty.E4M3
+    let tile_k = 128 / ty.bytes()
+    let tc = corpuscle.gpu.tensor(c, gemm_output(ty), [ldc, one])
     let ring = Ring {
-        a: k.shared(stages * A_TILE), b: k.shared(stages * 4 * PANEL), pipe: k.pipe(stages), map_a, map_b, height: 128, panels: 4, rank: zero,
+        a: k.shared(stages * A_TILE), b: k.shared(stages * 4 * PANEL), pipe: k.pipe(stages), map_a, map_b, tile_k, height: 128, panels: 4, rank: zero,
     }
     let tid = k.tid()
     let (by, bx) = l2_order(mut k, strip)
     let row0 = k.muli(by, 128)
     let col0 = k.muli(bx, 256)
-    let round = k.addi(depth, 63)
-    let tiles = k.divi(round, 64)
+    let round = k.addi(depth, tile_k - 1)
+    let tiles = k.divi(round, tile_k)
     let driver = k.eq(tid, zero)
     k.when(driver) { mut k =>
         ring.pipe.init(mut k, 2)
@@ -748,16 +773,15 @@ pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires
         let da: Vec<corpuscle.gpu.Val> = []
         let db: Vec<corpuscle.gpu.Val> = []
         for s in 0..4u64 {
-            // k advances along a's 128-byte rows and down b's rows.
+            // A K-major step advances 32 bytes within each swizzled row.
             let a_off = k.addi(a_base, s * 32)
             let pa = k.offset(ring.a, a_off, .I8)
             da.push(k.wgmma_desc(pa, 16))
-            let b_off = k.addi(b_base, s * 16 * 128)
-            let pb = k.offset(ring.b, b_off, .I8)
-            db.push(k.wgmma_desc(pb, PANEL))
+            let (pb, panel) = ring.b_step(mut k, b_base, s)
+            db.push(k.wgmma_desc(pb, panel))
         }
         k.wgmma_fence()
-        k.wgmma(ty, da, db, acc)
+        if fp8 { k.wgmma_kt(ty, da, db, acc) } else { k.wgmma(ty, da, db, acc) }
         k.wgmma_commit()
         k.wgmma_wait(0)
         k.when(leader) { mut k => stage.release(mut k) }
@@ -776,7 +800,7 @@ pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires
     k.finish()
 }
 
-// Blackwell GEMM for sm_100a. Blocks are height x 256 x 64. Thread 0 streams tiles through TMA, thread 32
+// Blackwell GEMM for sm_100a. Blocks are height x 256 x (128 bytes). Thread 0 streams tiles through TMA, thread 32
 // issues tcgen05 MMAs, and tensor memory holds a 128 x 256 accumulator per 128 rows, side by side. A
 // height of 256 reuses each b tile and so reads a third less from L2. Takes the same arguments as
 // gemm_wgmma. With pair, two blocks in a cluster cover twice the rows. Each stages its own rows of a and
@@ -785,7 +809,7 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     requires plan.stages >= 2 && plan.stages <= 4 && (plan.height == 128 || plan.height == 256) {
     let stages = plan.stages
     let parts = plan.height / 128
-    let suffix = if ty == corpuscle.gpu.Ty.BF16 { "bf16" } else { "f16" }
+    let suffix = gemm_suffix(ty)
     let kind = if pair { "pair_" } else { "" }
     let name = "gemm_tcgen05_$kind$suffix"
     let blocks = if pair { 2u64 } else { 1 }
@@ -801,11 +825,13 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     let ldc = k.param(.I32)
     let one = k.int(1)
     let zero = k.int(0)
-    let tc = corpuscle.gpu.tensor(c, ty, [ldc, one])
+    let fp8 = ty == corpuscle.gpu.Ty.E4M3
+    let tile_k = 128 / ty.bytes()
+    let tc = corpuscle.gpu.tensor(c, gemm_output(ty), [ldc, one])
     let block_x = k.block_x()
     let rank = k.remi(block_x, blocks)
     let ring = Ring {
-        a: k.shared(stages * parts * A_TILE), b: k.shared(stages * panels * PANEL), pipe: k.pipe(stages), map_a, map_b, height: plan.height, panels, rank,
+        a: k.shared(stages * parts * A_TILE), b: k.shared(stages * panels * PANEL), pipe: k.pipe(stages), map_a, map_b, tile_k, height: plan.height, panels, rank,
     }
     let done = k.shared(8)
     let cell = k.shared(4)
@@ -818,8 +844,8 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     let col0 = k.muli(bx, 256)
     let own_cols = k.muli(rank, panels * 64)
     let b_col0 = k.add(col0, own_cols)
-    let round = k.addi(depth, 63)
-    let tiles = k.divi(round, 64)
+    let round = k.addi(depth, tile_k - 1)
+    let tiles = k.divi(round, tile_k)
     let driver = k.eq(tid, zero)
     k.when(driver) { mut k =>
         ring.pipe.init(mut k, 1)
@@ -856,9 +882,8 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
             let a_base = k.muli(slot, parts * A_TILE)
             let b_base = k.muli(slot, panels * PANEL)
             for s in 0..4u64 {
-                let b_off = k.addi(b_base, s * 16 * 128)
-                let pb = k.offset(ring.b, b_off, .I8)
-                let db = k.tcgen05_desc(pb, PANEL)
+                let (pb, panel) = ring.b_step(mut k, b_base, s)
+                let db = k.tcgen05_desc(pb, panel)
                 let step = k.int(s)
                 let later = k.add(t, step)
                 let accumulate = k.lt(zero, later)
@@ -867,7 +892,11 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
                     let pa = k.offset(ring.a, a_off, .I8)
                     let da = k.tcgen05_desc(pa, 16)
                     let d = k.tmem_at(base, zero, p * 256)
-                    k.tcgen05_mma(ty, d, da, db, blocks * 128, 256, accumulate)
+                    if fp8 {
+                        k.tcgen05_mma_kt(ty, d, da, db, blocks * 128, 256, accumulate)
+                    } else {
+                        k.tcgen05_mma(ty, d, da, db, blocks * 128, 256, accumulate)
+                    }
                 }
             }
             // The commit releases this stage to the driver when its MMAs finish.
@@ -892,7 +921,7 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
         let out: Vec<corpuscle.gpu.Val> = []
         for j in 0..32u64 {
             let v = k.select(computed, x[j], blank)
-            out.push(k.narrow(v, ty))
+            out.push(k.narrow(v, tc.ty))
         }
         // Whole aligned rows take 16-byte stores. Two-element stores handle the edges, but writing the
         // full result that way costs more time than computing it.
@@ -907,7 +936,7 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
             for q in 0..4u64 {
                 let word = k.pack8(out.view_of()[q * 8..q * 8 + 8])
                 let at = k.int(q * 8)
-                let p = k.offset(start, at, ty)
+                let p = k.offset(start, at, tc.ty)
                 k.store(p, word)
             }
         }
