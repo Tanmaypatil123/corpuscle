@@ -2,16 +2,16 @@ namespace corpuscle.gpu
 
 // Structured GPU kernels. Ops append MLIR (arith, scf, llvm, nvvm); mlir-opt lowers and folds it.
 @derive(Copy, Eq)
-pub enum Ty { I1, I8, I32, I64, F16, BF16, F32, F16x2, BF16x2, I32x2, I32x4, Global, Shared, Generic, Tensor }
+pub enum Ty { I1, I8, I32, I64, E4M3, F16, BF16, F32, F16x2, BF16x2, I32x2, I32x4, Global, Shared, Generic, Tensor }
 pub fn Ty.mlir(t: Ty) -> str {
     match t {
-        .I1 => "i1", .I8 => "i8", .I32 => "i32", .I64 => "i64", .F16 => "f16", .BF16 => "bf16", .F32 => "f32",
+        .I1 => "i1", .I8 | .E4M3 => "i8", .I32 => "i32", .I64 => "i64", .F16 => "f16", .BF16 => "bf16", .F32 => "f32",
         .F16x2 => "vector<2xf16>", .BF16x2 => "vector<2xbf16>", .I32x2 => "vector<2xi32>", .I32x4 => "vector<4xi32>",
         .Global => "!llvm.ptr<1>", .Shared => "!llvm.ptr<3>", .Generic => "!llvm.ptr", .Tensor => "!llvm.ptr<6>",
     }
 }
 pub fn Ty.bytes(t: Ty) -> u64 {
-    match t { .I1 | .I8 => 1, .F16 | .BF16 => 2, .I32x2 | .I64 | .Global | .Shared | .Generic => 8, .I32x4 => 16, _ => 4 }
+    match t { .I1 | .I8 | .E4M3 => 1, .F16 | .BF16 => 2, .I32x2 | .I64 | .Global | .Shared | .Generic => 8, .I32x4 => 16, _ => 4 }
 }
 pub fn Ty.pair(t: Ty) -> Ty {
     match t { .I32 => .I32x2, .BF16 => .BF16x2, _ => .F16x2 }
@@ -340,7 +340,8 @@ pub fn Kernel.wgmma(mut k: Kernel, ty: Ty, a: [Val], b: [Val], c: [Reg]) { k.wgm
 // The same with a K-major b, such as rows of keys in Q * K^T.
 pub fn Kernel.wgmma_kt(mut k: Kernel, ty: Ty, a: [Val], b: [Val], c: [Reg]) { k.wgmma_as(ty, a, b, c, true) }
 priv fn Kernel.wgmma_as(mut k: Kernel, ty: Ty, a: [Val], b: [Val], c: [Reg], k_major: bool) requires a.len() == b.len() && c.len() % 4 == 0 {
-    let kind = if ty == Ty.BF16 { "bf16" } else { "f16" }
+    let kind = match ty { .E4M3 => "e4m3", .BF16 => "bf16", _ => "f16" }
+    let depth = 32 / ty.bytes()
     let fields = std.text.join(["f32" for _r in c], ", ")
     let order = if k_major { "col" } else { "row" }
     let pack = "!llvm.struct<($fields)>"
@@ -350,7 +351,7 @@ priv fn Kernel.wgmma_as(mut k: Kernel, ty: Ty, a: [Val], b: [Val], c: [Reg], k_m
         s = k.op(.F32, "llvm.insertvalue %v${v.id}, %v${s.id}[$i] : $pack")
     }
     for i in 0..a.len() {
-        s = k.op(.F32, "nvvm.wgmma.mma_async %v${a[i].id}, %v${b[i].id}, %v${s.id}, <m = 64, n = ${c.len() * 2}, k = 16>, D [<f32>, <one>], A [<$kind>, <one>, <row>], B [<$kind>, <one>, <$order>] : $pack -> $pack")
+        s = k.op(.F32, "nvvm.wgmma.mma_async %v${a[i].id}, %v${b[i].id}, %v${s.id}, <m = 64, n = ${c.len() * 2}, k = $depth>, D [<f32>, <one>], A [<$kind>, <one>, <row>], B [<$kind>, <one>, <$order>] : $pack -> $pack")
     }
     for i in 0..c.len() {
         let v = k.op(.F32, "llvm.extractvalue %v${s.id}[$i] : $pack")
@@ -407,12 +408,14 @@ pub fn Kernel.tcgen05_mma_kt(mut k: Kernel, ty: Ty, d: Val, a: Val, b: Val, m: u
     k.tcgen05_as(ty, d, a, b, m, n, accumulate, true)
 }
 priv fn Kernel.tcgen05_as(mut k: Kernel, ty: Ty, d: Val, a: Val, b: Val, m: u64, n: u64, accumulate: Val, k_major: bool) {
+    // f8f6f4 uses format zero for E4M3 and consumes 32 values per step.
+    let kind = if ty == Ty.E4M3 { "f8f6f4" } else { "f16" }
     let format = if ty == Ty.BF16 { 1u64 } else { 0 }
     // FP32 output, input formats, b's order, then n/8 and m/16.
     let n_major = if k_major { 0u64 } else { 1 }
     let bits = (1u64 << 4) | (format << 7) | (format << 10) | (n_major << 16) | ((n / 8) << 17) | ((m / 16) << 24)
     let desc = k.int(bits)
-    k.line("nvvm.tcgen05.mma %v${d.id}, %v${a.id}, %v${b.id}, %v${desc.id}, %v${accumulate.id} {kind = #nvvm.tcgen05_mma_kind<f16>, ctaGroup = #nvvm.cta_group<cta_${k.cluster}>} : (!llvm.ptr<6>, ${a.ty.mlir()}, i64, i32, i1)")
+    k.line("nvvm.tcgen05.mma %v${d.id}, %v${a.id}, %v${b.id}, %v${desc.id}, %v${accumulate.id} {kind = #nvvm.tcgen05_mma_kind<$kind>, ctaGroup = #nvvm.cta_group<cta_${k.cluster}>} : (!llvm.ptr<6>, ${a.ty.mlir()}, i64, i32, i1)")
 }
 // Each lane reads its own row of n FP32 columns.
 pub fn Kernel.tmem_load(mut k: Kernel, p: Val, n: u64) -> Vec<Val> requires n >= 1 && n <= 128 && n & (n - 1) == 0 {

@@ -21,9 +21,9 @@ PORTABLE = ["transpose", "transpose_views", "gemm_fma", "softmax"]
 MMA = ["mma_peak_f16", "mma_peak_bf16", "gemm_mma_f16", "gemm_mma_bf16", "gemm_mma_i8"]
 MATRIX = {"sm_75": PORTABLE, "sm_80": PORTABLE + MMA, "sm_86": PORTABLE + MMA, "sm_89": PORTABLE + MMA,
           "sm_90": PORTABLE + MMA + ["transpose16"], "sm_100": PORTABLE + MMA + ["transpose16"],
-          "sm_90a": ["gemm_wgmma_f16", "gemm_wgmma_bf16", "chain_wgmma_f16", "chain_wgmma_bf16"],
-          "sm_100a": ["gemm_tcgen05_f16", "gemm_tcgen05_bf16",
-                      "gemm_tcgen05_pair_f16", "gemm_tcgen05_pair_bf16",
+          "sm_90a": ["gemm_wgmma_f16", "gemm_wgmma_bf16", "gemm_wgmma_fp8", "chain_wgmma_f16", "chain_wgmma_bf16"],
+          "sm_100a": ["gemm_tcgen05_f16", "gemm_tcgen05_bf16", "gemm_tcgen05_fp8",
+                      "gemm_tcgen05_pair_f16", "gemm_tcgen05_pair_bf16", "gemm_tcgen05_pair_fp8",
                       "chain_tcgen05_f16", "chain_tcgen05_bf16", "fa4_f16", "fa4_bf16"]}
 # height, stages, L2 strip, multiplies between copies. sm_86 and sm_89 have about 100 KB of shared memory per block, others more.
 # tune.py searches for these.
