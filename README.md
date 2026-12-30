@@ -120,7 +120,7 @@ with corpuscle.Device(kernels="build/kernels") as gpu:
 
 ### Use it from Blood
 
-Add the DSL to a Blood project:
+Add the DSL to a project made with `blood new`:
 
 ```sh
 blood pkg add github:Tanmaypatil123/corpuscle@v0.0.3 --path kernel --name corpuscle --caps=.Env,.Stdio
@@ -146,7 +146,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 ```
 
-`compile_one` in [build_kernels.py](tools/build_kernels.py) shows the commands that turn MLIR into a cubin. `corpuscle.gpu` and `corpuscle.tensor` hold the full builder that the kernels here use.
+[Use Corpuscle from a Blood project](docs/blood.md) goes from an empty folder to a kernel running on your GPU, and covers the finished kernels, versions and common errors.
 
 ### Build or change kernels
 
@@ -262,7 +262,7 @@ docs/            Benchmark methods and design notes
 
 ## Releasing
 
-CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the version in the two install commands above.
+CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, set the version in [package.blood](kernel/package.blood) and create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the version in the install commands above and in [docs/blood.md](docs/blood.md).
 
 ## Roadmap
 
