@@ -50,7 +50,7 @@ Blood's own LLVM IR output is useful for inspecting host code. Device code needs
 
 ## GPU testing on Modal
 
-[Modal](https://modal.com/docs/guide/gpu) is the integration and benchmark environment. The kernel suite runs there through [modal_test.py](../modal_test.py). The vector-add suite does not yet. The local RTX 3060 is one smoke-test device. The DSL must support multiple NVIDIA GPU generations without requiring users to rewrite a kernel for each one.
+[Modal](https://modal.com/docs/guide/gpu) is the integration and benchmark environment. The kernel suite runs there through [modal_test.py](../tools/modal_test.py). The vector-add suite does not yet. The local RTX 3060 is one smoke-test device. The DSL must support multiple NVIDIA GPU generations without requiring users to rewrite a kernel for each one.
 
 | Modal GPU selector | Baseline target | Test focus |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ The numbered points below are the original plan, not a description of the curren
 
 ## Toolchain
 
-[pixi.toml](../pixi.toml) and [get_blood.py](../get_blood.py) pin every tool, and `pixi run` puts them on PATH without touching the system.
+[pixi.toml](../pixi.toml) and [get_blood.py](../tools/get_blood.py) pin every tool, and `pixi run` puts them on PATH without touching the system.
 
 | Tool | Source | Version |
 | --- | --- | --- |

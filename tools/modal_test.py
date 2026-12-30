@@ -1,19 +1,21 @@
 """Run compiled kernels on Modal GPUs. Select the workspace with MODAL_PROFILE.
 
-python modal_test.py --folders build/kernels --gpus A100 L4 [--kernels gemm_mma_f16]
+python tools/modal_test.py --folders build/kernels --gpus A100 L4 [--kernels gemm_mma_f16]
 Each folder holds build_kernels.py output. All folders share one container per GPU.
 """
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import modal
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "corpuscle"))  # In the container, gpu_test.py sits beside this file instead.
 import gpu_test
 
-ROOT = Path(__file__).resolve().parent
 app = modal.App("corpuscle-test")
-image = modal.Image.debian_slim(python_version="3.12").pip_install("numpy==2.3.5", "torch").add_local_file(ROOT / "gpu_test.py", "/root/gpu_test.py")
+image = modal.Image.debian_slim(python_version="3.12").pip_install("numpy==2.3.5", "torch").add_local_file(ROOT / "corpuscle" / "gpu_test.py", "/root/gpu_test.py")
 
 
 @app.function(image=image, timeout=300, max_containers=1)

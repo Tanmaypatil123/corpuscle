@@ -16,9 +16,8 @@ Repository = "https://github.com/Tanmaypatil123/corpuscle"
 [project.scripts]
 corpuscle = "corpuscle.__main__:main"
 
-# build_kernels.py --package fills build/package/kernels.
+# tools/build_kernels.py --package fills build/package/kernels.
 [tool.hatch.build.targets.wheel]
 packages = ["corpuscle"]
 [tool.hatch.build.targets.wheel.force-include]
-"gpu_test.py" = "corpuscle/gpu_test.py"
 "build/package/kernels" = "corpuscle/kernels"
