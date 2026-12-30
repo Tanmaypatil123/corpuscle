@@ -29,7 +29,7 @@ MATRIX = {"sm_75": PORTABLE, "sm_80": PORTABLE + MMA, "sm_86": PORTABLE + MMA, "
 # tune.py searches for these.
 PLANS = {"sm_80": (256, 3, 0, 4), "sm_86": (256, 2, 0, 2), "sm_89": (256, 2, 8, 2), "sm_90": (256, 3, 0, 4),
          "sm_100": (256, 3, 0, 4),
-         "sm_90a": (128, 4, 4, 0), "sm_100a": (256, 3, 4, 0)}
+         "sm_90a": (128, 4, 2, 0), "sm_100a": (256, 3, 4, 0)}
 # Each block of a pair stages half of b, which leaves room for a fourth stage.
 PAIR_PLAN = (256, 4, 0, 0)
 
