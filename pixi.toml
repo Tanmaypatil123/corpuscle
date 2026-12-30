@@ -2,7 +2,7 @@
 [workspace]
 name = "corpuscle"
 channels = ["conda-forge"]
-platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]
+platforms = ["linux-64", "linux-aarch64", "win-64"]
 
 [dependencies]
 python = "3.12.*"
@@ -12,17 +12,10 @@ llvm-tools = "23.1.7.*"
 [pypi-dependencies]
 numpy = ">=2.3,<3"
 hatchling = ">=1.27,<2"
-
-# NVIDIA publishes ptxas for Linux and Windows only. On a Mac, build with --ptx-only.
-[target.linux-64.pypi-dependencies]
-nvidia-cuda-nvcc = "==13.1.80"
-[target.linux-aarch64.pypi-dependencies]
-nvidia-cuda-nvcc = "==13.1.80"
-[target.win-64.pypi-dependencies]
-nvidia-cuda-nvcc = "==13.1.80"
+nvidia-cuda-nvcc = "==13.1.80"  # ptxas
 
 # Put Blood and ptxas on PATH.
-[target.unix.activation.env]
+[target.linux.activation.env]
 PATH = "$PIXI_PROJECT_ROOT/.toolchain/bin:$CONDA_PREFIX/lib/python3.12/site-packages/nvidia/cu13/bin:$PATH"
 [target.win-64.activation.env]
 PATH = "%PIXI_PROJECT_ROOT%\\.toolchain\\bin;%CONDA_PREFIX%\\Lib\\site-packages\\nvidia\\cu13\\bin;%PATH%"

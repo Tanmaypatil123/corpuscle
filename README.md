@@ -71,7 +71,7 @@ You don't need to install LLVM, MLIR or the CUDA toolkit.
 Install the wheel from the [latest release](https://github.com/Tanmaypatil123/corpuscle/releases). It holds compiled kernels for every GPU generation, and the same file works on Windows and Linux.
 
 ```sh
-pip install https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.1.0/corpuscle-0.1.0-py3-none-any.whl
+pip install https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.0.3/corpuscle-0.0.3-py3-none-any.whl
 corpuscle list    # every kernel and its GPU targets
 corpuscle test    # check and time the ones your GPU supports
 ```
@@ -110,13 +110,12 @@ pixi run test     # test them on your GPU
 
 The first run downloads Blood, MLIR, LLVM and `ptxas` into the repository folder, at the versions pinned in [get_blood.py](tools/get_blood.py) and [pixi.lock](pixi.lock). Nothing is installed system-wide. Delete `.pixi` and `.toolchain` to remove it all.
 
-| Platform | Builds | Also needs |
-| --- | --- | --- |
-| Linux x86-64 and arm64, glibc 2.27+ | Everything | Clang 16+ |
-| Windows 10/11 x86-64 | Everything | LLVM's Clang, Visual Studio C++ Build Tools, and 6 GB of disk space |
-| macOS 15+ on Apple Silicon | PTX only, with `pixi run build --ptx-only` | Xcode Command Line Tools |
+| Platform | Also needs |
+| --- | --- |
+| Linux x86-64 and arm64, glibc 2.27+ | Clang 16+ |
+| Windows 10/11 x86-64 | LLVM's Clang, Visual Studio C++ Build Tools, and 6 GB of disk space |
 
-NVIDIA has no `ptxas` or driver for macOS, so a Mac can develop kernels but not assemble or run them.
+macOS is not supported, because NVIDIA has no driver or `ptxas` for it.
 
 `pixi run bench` builds and times the original vector-add example. Add `--compile-only` to skip the GPU. `pixi task list` shows every command, and `pixi run python <script>` runs any other script with the tools on PATH.
 
@@ -211,7 +210,7 @@ docs/            Benchmark methods and design notes
 
 ## Releasing
 
-CI checks and compiles every kernel on Linux, Windows and macOS, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, set the version in [pyproject.toml](pyproject.toml) and push the matching tag, such as `v0.1.0`.
+CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the install link above.
 
 ## Roadmap
 

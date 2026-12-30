@@ -2,7 +2,7 @@
 
 python tools/build_kernels.py [--targets sm_80 sm_90a] [--kernels transpose ...] [--out build/kernels]
 --package also writes OUT.zip, which gpu_test.py can run with only an NVIDIA driver, Python and NumPy,
-and build/package, which pyproject.toml puts in the wheel. --ptx-only stops before ptxas, which macOS does not have.
+and build/package, which pyproject.toml puts in the wheel.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -40,7 +40,7 @@ def plan_for(name, target):
     return PAIR_PLAN if "_pair_" in name else PLANS.get(target, [])
 
 
-def compile_one(gen, out, name, target, plan, ptx_only=False):
+def compile_one(gen, out, name, target, plan):
     def run(*args, **kw):
         r = subprocess.run([str(a) for a in args], capture_output=True, **kw)
         if r.returncode:
@@ -56,8 +56,6 @@ def compile_one(gen, out, name, target, plan, ptx_only=False):
     if "alloca" in path(".ll").read_text():
         raise RuntimeError(f"{name} {target}: a register was not promoted")
     run("llc", "-O3", "-mtriple=nvptx64-nvidia-cuda", f"-mcpu={target}", path(".ll"), "-o", path(".ptx"))
-    if ptx_only:
-        return f"{name:16} {target:8} PTX"
     # Warps are dealt over a core's four partitions, which hold 512 registers per lane each. CUDA refuses to
     # launch a block that needs more.
     block = int(re.search(rb"block=(\d+)", path(".mlir").read_bytes())[1])
@@ -80,10 +78,7 @@ def main():
     p.add_argument("--plan", nargs=4, type=int, metavar=("HEIGHT", "STAGES", "STRIP", "GAP"), help="override the tensor-core plan")
     p.add_argument("--out", type=Path, default=ROOT / "build" / "kernels")
     p.add_argument("--package", action="store_true", help="also zip the results and prepare the wheel")
-    p.add_argument("--ptx-only", action="store_true", help="stop at PTX, without ptxas")
     opts = p.parse_args()
-    if opts.package and opts.ptx_only:
-        p.error("--package needs cubins, so it cannot be combined with --ptx-only")
     out = opts.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     gen = out / ("generate.exe" if os.name == "nt" else "generate")
@@ -91,7 +86,7 @@ def main():
     jobs = [(name, t) for t in opts.targets for name in MATRIX[t] if not opts.kernels or name in opts.kernels]
     failed = 0
     with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
-        futures = [pool.submit(compile_one, gen, out, n, t, opts.plan or plan_for(n, t), opts.ptx_only) for n, t in jobs]
+        futures = [pool.submit(compile_one, gen, out, n, t, opts.plan or plan_for(n, t)) for n, t in jobs]
         for f in futures:
             try:
                 print(f.result(), flush=True)
