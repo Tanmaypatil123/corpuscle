@@ -1,4 +1,4 @@
-namespace hg_runtime
+namespace cor_runtime
 
 @derive(Copy)
 struct Shape { block: u32, shared: u32, rows: u64, cols: u64 }

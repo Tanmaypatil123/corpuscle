@@ -4,7 +4,7 @@ Methods and full measurements behind the numbers in the [README](../README.md).
 
 ## Kernel results on six GPUs
 
-TFLOP/s for BF16 8192³ products, FP32 2048³ for `gemm_fma`, and GB/s read plus written for an 8192² FP32 transpose. cuBLAS is `torch.matmul` in PyTorch 2.16 on the same GPU in the same container. The last column compares it with the fastest Hemoglobin kernel. [Raw results](../benchmarks/kernels.json).
+TFLOP/s for BF16 8192³ products, FP32 2048³ for `gemm_fma`, and GB/s read plus written for an 8192² FP32 transpose. cuBLAS is `torch.matmul` in PyTorch 2.16 on the same GPU in the same container. The last column compares it with the fastest Corpuscle kernel. [Raw results](../benchmarks/kernels.json).
 
 | GPU | transpose GB/s | gemm_fma | gemm_mma | wgmma or paired tcgen05 | cuBLAS | Share of cuBLAS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,7 +56,7 @@ All 14 cases match NumPy bit for bit on each GPU, including -128 inputs, k = 0, 
 
 TFLOP/s for the BF16 forward pass with head dimension 128, counting 4·heads·length²·128 operations and half that with a causal mask. The authors' kernel is `flash-attn-4` 4.0.0b45. PyTorch is 2.16 with its flash backend. All three alternate in one process on one GPU, and each number is the median of 24 batches of 4 launches. [Raw results](../benchmarks/fa4-b200.json).
 
-| Heads × length | Mask | Hemoglobin | Authors' FA4 | PyTorch | Share of authors' |
+| Heads × length | Mask | Corpuscle | Authors' FA4 | PyTorch | Share of authors' |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 32 × 2,048 | none | 975 | 792 | 318 | 123% |
 | 32 × 2,048 | causal | 666 | 410 | 212 | 163% |
@@ -82,9 +82,9 @@ The [CuTe implementation](../cute_vector.py) matches the Blood FP32 kernel's lay
 
 Each median pools 90 batches across [run 1](../benchmarks/cute-1.json), [run 2](../benchmarks/cute-2.json) and [run 3](../benchmarks/cute-3.json). Each run uses 30 warm-ups per kernel and 30 paired CUDA-event batches of 50 launches per kernel per size, alternating launch order. The last column takes the median of 100 × (Blood / CuTe − 1) within pairs, so it can differ from the ratio of the two pooled medians. The middle half of the paired differences spans zero at all sizes. Neither kernel consistently won.
 
-Both kernels passed the same nine correctness cases. Each used 18 registers per thread. Disassembly showed eight global loads, four FP32 adds and four global stores per fully active thread in both kernels. CuTe used its bundled NVVM backend and Hemoglobin used LLVM NVPTX plus the local CUDA assembler. These numbers apply to these implementations and this device.
+Both kernels passed the same nine correctness cases. Each used 18 registers per thread. Disassembly showed eight global loads, four FP32 adds and four global stores per fully active thread in both kernels. CuTe used its bundled NVVM backend and Corpuscle used LLVM NVPTX plus the local CUDA assembler. These numbers apply to these implementations and this device.
 
-To repeat after activating the toolchain above, use Python 3.14 on Windows.
+To repeat, open `pixi shell` for the Blood and LLVM tools and use your own Python 3.14 on Windows. CuTe needs its own environment.
 
 ```powershell
 python -m venv build\cute-env
@@ -126,10 +126,10 @@ Median microseconds per launch, by number of elements. The smaller vectors fit i
 
 [Blood FFI bindings](../runtime/driver.blood) call the CUDA driver directly. [The Blood launch loop](../runtime/launch.blood) packs device pointers, i32 and f32 arguments and sets the grid, block size, dynamic shared memory and stream. A [small C helper](../runtime/abi.c) provides a monotonic clock and stable argument storage. The native executable runs without Python once built.
 
-On Windows x64, install Visual Studio C++ Build Tools with the Windows SDK and set `CUDA_PATH` to a toolkit containing `lib\x64\cuda.lib`. Activate the Blood and LLVM tools as above. Run from the repository root.
+On Windows x64, install Visual Studio C++ Build Tools with the Windows SDK and set `CUDA_PATH` to a toolkit containing `lib\x64\cuda.lib`. Run from the repository root.
 
 ```powershell
-python launch_bench.py --rounds 10
+pixi run python launch_bench.py --rounds 10
 ```
 
 This [comparison](../launch_bench.py) builds one cubin for device 0, checks its SHA-256 throughout, builds the release launcher and writes `build/launch.json`. For a standalone rerun with the generated `vector_add.mlir` header and matching `vector_add.cubin` in place, use the following commands.

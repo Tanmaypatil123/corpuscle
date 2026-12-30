@@ -19,11 +19,11 @@ The generator specializes four guarded operations per thread. The first draft su
 
 ```blood
 pub fn vector_add() -> str {
-    let tv = hg.layout(128, 4)
-    let k = hg.begin(tv)
-    let a = hg.tensor("a")
-    let b = hg.tensor("b")
-    let out = hg.tensor("out")
+    let tv = cor.layout(128, 4)
+    let k = cor.begin(tv)
+    let a = cor.tensor("a")
+    let b = cor.tensor("b")
+    let out = cor.tensor("out")
     for v in 0..tv.values {
         let lane = k.partition(v)
         let x = k.load(a, lane)
@@ -69,11 +69,17 @@ The numbered points below are the original plan, not a description of the curren
 
 ## Toolchain
 
-The layout library should require only Blood and CPU tests. For the compiler, use **LLVM and MLIR 23.1.8** from the [same stable release](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.8). Keep the project toolchain separate from system Clang.
+[pixi.toml](../pixi.toml) and [get_blood.py](../get_blood.py) pin every tool, and `pixi run` puts them on PATH without touching the system.
 
-- Enable the MLIR project and the X86 and NVPTX targets. Include the development headers, libraries and CMake packages for both LLVM and MLIR.
-- Check for `MLIRConfig.cmake`, `LLVMConfig.cmake`, `mlir-opt`, `mlir-translate` and `llc`. Confirm that `llc --version` lists NVPTX.
-- Use a compatible NVIDIA driver and the CUDA toolkit for GPU tests. CUDA 13.1 is the initial local test target.
+| Tool | Source | Version |
+| --- | --- | --- |
+| Blood | GitHub release, checked by SHA-256 | 0.0.26 |
+| `mlir-opt`, `mlir-translate`, `llc` | conda-forge | 23.1.7 |
+| `ptxas` | NVIDIA's `nvidia-cuda-nvcc` wheel on PyPI | 13.1.80 |
+
+The published benchmarks used a local build of LLVM 23.1.8. For all 63 kernel builds, 23.1.7 gives the same PTX apart from comments, and the assembled machine code is identical.
+
+To use your own tools instead, put them on PATH and run the Python scripts directly. `llc --version` must list `nvptx64`.
 
 ## References
 

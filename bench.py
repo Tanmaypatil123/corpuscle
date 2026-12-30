@@ -166,7 +166,7 @@ def run_modal(gpus):
     stages = build(TARGETS)
     header = (BUILD / "vector_add.mlir").read_bytes().splitlines()[0] + b"\n"
     cubins = {t: (BUILD / (t + ".cubin")).read_bytes() for t in TARGETS}
-    app = modal.App("hemoglobin-vector-add")
+    app = modal.App("corpuscle-vector-add")
     image = modal.Image.debian_slim(python_version="3.12").pip_install("numpy==2.3.5")
     worker = app.function(image=image, timeout=300, max_containers=1)(remote)
     calls, results = {}, {}

@@ -1,4 +1,4 @@
-namespace hg_runtime
+namespace cor_runtime
 
 // CUDA Driver API, 64-bit host. Opaque handles are pointer-sized.
 extern service Driver {
@@ -26,8 +26,8 @@ extern service Driver {
     fn record(e: u64, stream: u64) -> i32 = "cuEventRecord"
     fn wait(e: u64) -> i32 = "cuEventSynchronize"
     fn elapsed(mut ms: f32, start: u64, end: u64) -> i32 = "cuEventElapsedTime"
-    fn clock() -> u64 = "hg_clock"
-    fn frequency() -> u64 = "hg_frequency"
-    fn params(values: [u64]) -> u64 = "hg_params"
-    fn drop_params(p: u64) = "hg_release"
+    fn clock() -> u64 = "cor_clock"
+    fn frequency() -> u64 = "cor_frequency"
+    fn params(values: [u64]) -> u64 = "cor_params"
+    fn drop_params(p: u64) = "cor_release"
 }

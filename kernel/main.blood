@@ -1,12 +1,12 @@
-namespace hemoglobin
+namespace corpuscle
 
 // The Blood loop specializes the device program at generation time.
 pub fn vector_add() -> str {
-    let tv = hg.layout(128, 4)
-    let k = hg.begin(tv)
-    let a = hg.tensor("a")
-    let b = hg.tensor("b")
-    let out = hg.tensor("out")
+    let tv = cor.layout(128, 4)
+    let k = cor.begin(tv)
+    let a = cor.tensor("a")
+    let b = cor.tensor("b")
+    let out = cor.tensor("out")
     for v in 0..tv.values {
         let lane = k.partition(v)
         let x = k.load(a, lane)
@@ -19,14 +19,14 @@ pub fn vector_add() -> str {
 }
 
 // Without an argument, emit vector_add.
-pub fn main() -> u8 fails { std.sys.IoError, hg.layout.LayoutError } {
+pub fn main() -> u8 fails { std.sys.IoError, cor.layout.LayoutError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let name = if args.is_empty() { "vector_add" } else { args[0].clone() }
         // GEMM tuning: height, stages, L2 strip, multiplies between copies.
-        let plan = hg.kernels.MmaPlan { height: 256, stages: 2, strip: 0, gap: 0 }
+        let plan = cor.kernels.MmaPlan { height: 256, stages: 2, strip: 0, gap: 0 }
         if args.len() == 5 {
-            plan = hg.kernels.MmaPlan {
+            plan = cor.kernels.MmaPlan {
                 height: std.num.parse_u64(args[1]) ?? 0,
                 stages: std.num.parse_u64(args[2]) ?? 0,
                 strip: std.num.parse_u64(args[3]) ?? 0,
@@ -35,28 +35,28 @@ pub fn main() -> u8 fails { std.sys.IoError, hg.layout.LayoutError } {
         }
         let code = match name {
             "vector_add" => vector_add(),
-            "transpose" => hg.kernels.transpose()?,
-            "transpose_views" => hg.tensor.transpose_views()?,
-            "gemm_fma" => hg.kernels.gemm_fma()?,
-            "gemm_mma_i8" => hg.kernels.gemm_mma(.I8, plan)?,
-            "gemm_mma_f16" => hg.kernels.gemm_mma(.F16, plan)?,
-            "gemm_mma_bf16" => hg.kernels.gemm_mma(.BF16, plan)?,
-            "gemm_wgmma_f16" => hg.kernels.gemm_wgmma(.F16, plan.stages, plan.strip),
-            "gemm_wgmma_bf16" => hg.kernels.gemm_wgmma(.BF16, plan.stages, plan.strip),
-            "gemm_tcgen05_f16" => hg.kernels.gemm_tcgen05(.F16, plan, false),
-            "gemm_tcgen05_bf16" => hg.kernels.gemm_tcgen05(.BF16, plan, false),
-            "gemm_tcgen05_pair_f16" => hg.kernels.gemm_tcgen05(.F16, plan, true),
-            "gemm_tcgen05_pair_bf16" => hg.kernels.gemm_tcgen05(.BF16, plan, true),
-            "mma_peak_f16" => hg.kernels.mma_peak(.F16),
-            "mma_peak_bf16" => hg.kernels.mma_peak(.BF16),
-            "softmax" => hg.kernels.softmax(),
-            "transpose16" => hg.kernels.transpose16()?,
-            "fa4_f16" => hg.kernels.fa4(.F16),
-            "fa4_bf16" => hg.kernels.fa4(.BF16),
-            "chain_wgmma_f16" => hg.kernels.chain_wgmma(.F16),
-            "chain_wgmma_bf16" => hg.kernels.chain_wgmma(.BF16),
-            "chain_tcgen05_f16" => hg.kernels.chain_tcgen05(.F16),
-            "chain_tcgen05_bf16" => hg.kernels.chain_tcgen05(.BF16),
+            "transpose" => cor.kernels.transpose()?,
+            "transpose_views" => cor.tensor.transpose_views()?,
+            "gemm_fma" => cor.kernels.gemm_fma()?,
+            "gemm_mma_i8" => cor.kernels.gemm_mma(.I8, plan)?,
+            "gemm_mma_f16" => cor.kernels.gemm_mma(.F16, plan)?,
+            "gemm_mma_bf16" => cor.kernels.gemm_mma(.BF16, plan)?,
+            "gemm_wgmma_f16" => cor.kernels.gemm_wgmma(.F16, plan.stages, plan.strip),
+            "gemm_wgmma_bf16" => cor.kernels.gemm_wgmma(.BF16, plan.stages, plan.strip),
+            "gemm_tcgen05_f16" => cor.kernels.gemm_tcgen05(.F16, plan, false),
+            "gemm_tcgen05_bf16" => cor.kernels.gemm_tcgen05(.BF16, plan, false),
+            "gemm_tcgen05_pair_f16" => cor.kernels.gemm_tcgen05(.F16, plan, true),
+            "gemm_tcgen05_pair_bf16" => cor.kernels.gemm_tcgen05(.BF16, plan, true),
+            "mma_peak_f16" => cor.kernels.mma_peak(.F16),
+            "mma_peak_bf16" => cor.kernels.mma_peak(.BF16),
+            "softmax" => cor.kernels.softmax(),
+            "transpose16" => cor.kernels.transpose16()?,
+            "fa4_f16" => cor.kernels.fa4(.F16),
+            "fa4_bf16" => cor.kernels.fa4(.BF16),
+            "chain_wgmma_f16" => cor.kernels.chain_wgmma(.F16),
+            "chain_wgmma_bf16" => cor.kernels.chain_wgmma(.BF16),
+            "chain_tcgen05_f16" => cor.kernels.chain_tcgen05(.F16),
+            "chain_tcgen05_bf16" => cor.kernels.chain_tcgen05(.BF16),
             _ => {
                 std.sys.Stdio.eprintln("Unknown kernel $name")
                 return 2

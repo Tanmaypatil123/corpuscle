@@ -1,4 +1,4 @@
-"""Check and time compiled hemoglobin kernels. Runs anywhere with a CUDA driver and NumPy."""
+"""Check and time compiled corpuscle kernels. Runs anywhere with a CUDA driver and NumPy."""
 import argparse
 import ctypes as c
 import json
@@ -13,9 +13,13 @@ import numpy as np
 GUARD = 0x5A
 
 
+def driver():
+    return c.WinDLL("nvcuda.dll") if os.name == "nt" else c.CDLL("libcuda.so.1")
+
+
 class Cuda:
     def __init__(self):
-        self.lib = c.WinDLL("nvcuda.dll") if os.name == "nt" else c.CDLL("libcuda.so.1")
+        self.lib = driver()
         self("cuInit", 0)
         ctx, name, major, minor = c.c_void_p(), c.create_string_buffer(256), c.c_int(), c.c_int()
         self("cuDeviceGetName", name, 256, 0)
