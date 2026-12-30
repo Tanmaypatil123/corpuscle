@@ -18,14 +18,15 @@ def driver():
 
 
 class Cuda:
-    def __init__(self):
+    def __init__(self, device=0):
         self.lib = driver()
         self("cuInit", 0)
         ctx, name, major, minor = c.c_void_p(), c.create_string_buffer(256), c.c_int(), c.c_int()
-        self("cuDeviceGetName", name, 256, 0)
-        self("cuDeviceComputeCapability", c.byref(major), c.byref(minor), 0)
-        self("cuDevicePrimaryCtxRetain", c.byref(ctx), 0)
+        self("cuDeviceGetName", name, 256, device)
+        self("cuDeviceComputeCapability", c.byref(major), c.byref(minor), device)
+        self("cuDevicePrimaryCtxRetain", c.byref(ctx), device)
         self("cuCtxSetCurrent", ctx)
+        self.device, self.ctx = device, ctx
         self.name, self.sm = name.value.decode(), major.value * 10 + minor.value
         self.events = [c.c_void_p(), c.c_void_p()]
         for e in self.events:
@@ -42,8 +43,12 @@ class Cuda:
         raw = np.ascontiguousarray(array)
         p = c.c_void_p()
         self("cuMemAlloc_v2", c.byref(p), c.c_size_t(max(raw.nbytes, 16)))
-        if raw.nbytes:
-            self("cuMemcpyHtoD_v2", p, c.c_void_p(raw.ctypes.data), c.c_size_t(raw.nbytes))
+        try:
+            if raw.nbytes:
+                self("cuMemcpyHtoD_v2", p, c.c_void_p(raw.ctypes.data), c.c_size_t(raw.nbytes))
+        except BaseException:
+            self.lib.cuMemFree_v2(p)
+            raise
         return p
 
     def download(self, p, like):
@@ -214,23 +219,34 @@ def i8_matrices(rng, m, n, k):
     return [rng.integers(-128, 128, shape, dtype=np.int8) for shape in ((m, k), (k, n))]
 
 
+def slices(rows, cols, kernel, grid_rows=65535):
+    """Yield (first row, row count, grid). CUDA allows 65535 blocks in y, so tall matrices take several launches."""
+    for row in range(0, rows, grid_rows * kernel.tile_m):
+        count = min(rows - row, grid_rows * kernel.tile_m)
+        yield row, count, (up(cols, kernel.tile_n) * kernel.cluster, up(count, kernel.tile_m))
+
+
 class Gemm:
     """Launch c = a @ b through whichever interface the kernel has. a, b and out are arrays or device pointers."""
 
     def __init__(self, cuda, kernel, kind, m, n, k, lda, ldb, ldc, a, b, out, grid_rows=65535):
         self.cuda, self.kernel, self.out, self.owned, self.calls = cuda, kernel, out, [], []
+        try:
+            self.prepare(kind, m, n, k, lda, ldb, ldc, a, b, out, grid_rows)
+        except BaseException:
+            self.close()
+            raise
+
+    def prepare(self, kind, m, n, k, lda, ldb, ldc, a, b, out, grid_rows):
+        cuda, kernel = self.cuda, self.kernel
         pa, pb, self.pc = [x if isinstance(x, c.c_void_p) else self.own(cuda.upload(x)) for x in (a, b, out)]
         if 0 in (m, n):
             return
         size = {"i8": 1, "f32": 4}.get(kind, 2)
         out_size = 4 if kind == "i8" else size
-        tile_m, tile_n = kernel.tile_m, kernel.tile_n
         # A TMA view cannot be empty. With k = 0 the kernel never reads it.
         map_b = self.own(cuda.tensor_map(pb, kind, max(k, 1), n, ldb, 64)) if kernel.tma else None
-        # CUDA allows 65535 blocks in y, so tall matrices take several launches.
-        for row in range(0, m, grid_rows * tile_m):
-            rows = min(m - row, grid_rows * tile_m)
-            grid = up(n, tile_n) * kernel.cluster, up(rows, tile_m)
+        for row, rows, grid in slices(m, n, kernel, grid_rows):
             a_row, c_row = shifted(pa, row * lda * size), shifted(self.pc, row * ldc * out_size)
             if kernel.tma:
                 map_a = self.own(cuda.tensor_map(a_row, kind, rows, max(k, 1), lda, 128))
