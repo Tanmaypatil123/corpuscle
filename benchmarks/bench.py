@@ -10,7 +10,7 @@ from statistics import median
 import subprocess
 import time
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 GEN = BUILD / ("generate.exe" if os.name == "nt" else "generate")
 TARGETS = ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_100"]

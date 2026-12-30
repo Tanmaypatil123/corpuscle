@@ -1,6 +1,6 @@
 """Compare the Blood FlashAttention-4 kernel with the authors' own and with PyTorch on a Modal B200.
 
-python fa4_compare.py [--folder build/kernels] [--out build/fa4_compare.json]
+python benchmarks/fa4_compare.py [--folder build/kernels] [--out build/fa4_compare.json]
 Starts a billed GPU container. Select the workspace with MODAL_PROFILE.
 """
 import argparse
@@ -9,10 +9,10 @@ from pathlib import Path
 
 import modal
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 app = modal.App("corpuscle-fa4")
 image = (modal.Image.debian_slim(python_version="3.12").pip_install("torch", "numpy", "einops", "packaging")
-         .pip_install("flash-attn-4==4.0.0b45").add_local_file(ROOT / "gpu_test.py", "/root/gpu_test.py"))
+         .pip_install("flash-attn-4==4.0.0b45").add_local_file(ROOT / "corpuscle" / "gpu_test.py", "/root/gpu_test.py"))
 
 
 @app.function(image=image, gpu="B200", timeout=290)

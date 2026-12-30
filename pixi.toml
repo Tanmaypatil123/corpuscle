@@ -28,8 +28,10 @@ PATH = "$PIXI_PROJECT_ROOT/.toolchain/bin:$CONDA_PREFIX/lib/python3.12/site-pack
 PATH = "%PIXI_PROJECT_ROOT%\\.toolchain\\bin;%CONDA_PREFIX%\\Lib\\site-packages\\nvidia\\cu13\\bin;%PATH%"
 
 [tasks]
-blood = { cmd = "python get_blood.py", description = "Download the pinned Blood compiler" }
+blood = { cmd = "python tools/get_blood.py", description = "Download the pinned Blood compiler" }
 check = { cmd = "blood check && blood test", cwd = "kernel", depends-on = ["blood"], description = "Check and test the DSL, without a GPU" }
-build = { cmd = "python build_kernels.py", depends-on = ["blood"], description = "Compile every kernel" }
-test = { cmd = "python gpu_test.py build/kernels", description = "Test the compiled kernels on this machine's GPU" }
-package = { cmd = "python build_kernels.py --package && python -m hatchling build -t wheel", depends-on = ["blood"], description = "Build the wheel and zip" }
+build = { cmd = "python tools/build_kernels.py", depends-on = ["blood"], description = "Compile every kernel" }
+test = { cmd = "python corpuscle/gpu_test.py build/kernels", description = "Test the compiled kernels on this machine's GPU" }
+package = { cmd = "python tools/build_kernels.py --package && python -m hatchling build -t wheel", depends-on = ["blood"], description = "Build the wheel and zip" }
+tune = { cmd = "python tools/tune.py", depends-on = ["blood"], description = "Search for the fastest GEMM settings on a GPU" }
+bench = { cmd = "python benchmarks/bench.py", depends-on = ["blood"], description = "Build, check and time the vector-add example" }

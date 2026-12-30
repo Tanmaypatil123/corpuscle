@@ -4,7 +4,7 @@ Methods and full measurements behind the numbers in the [README](../README.md).
 
 ## Kernel results on six GPUs
 
-TFLOP/s for BF16 8192³ products, FP32 2048³ for `gemm_fma`, and GB/s read plus written for an 8192² FP32 transpose. cuBLAS is `torch.matmul` in PyTorch 2.16 on the same GPU in the same container. The last column compares it with the fastest Corpuscle kernel. [Raw results](../benchmarks/kernels.json).
+TFLOP/s for BF16 8192³ products, FP32 2048³ for `gemm_fma`, and GB/s read plus written for an 8192² FP32 transpose. cuBLAS is `torch.matmul` in PyTorch 2.16 on the same GPU in the same container. The last column compares it with the fastest Corpuscle kernel. [Raw results](../benchmarks/results/kernels.json).
 
 | GPU | transpose GB/s | gemm_fma | gemm_mma | wgmma or paired tcgen05 | cuBLAS | Share of cuBLAS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -54,7 +54,7 @@ All 14 cases match NumPy bit for bit on each GPU, including -128 inputs, k = 0, 
 
 ## FlashAttention-4 on the B200
 
-TFLOP/s for the BF16 forward pass with head dimension 128, counting 4·heads·length²·128 operations and half that with a causal mask. The authors' kernel is `flash-attn-4` 4.0.0b45. PyTorch is 2.16 with its flash backend. All three alternate in one process on one GPU, and each number is the median of 24 batches of 4 launches. [Raw results](../benchmarks/fa4-b200.json).
+TFLOP/s for the BF16 forward pass with head dimension 128, counting 4·heads·length²·128 operations and half that with a causal mask. The authors' kernel is `flash-attn-4` 4.0.0b45. PyTorch is 2.16 with its flash backend. All three alternate in one process on one GPU, and each number is the median of 24 batches of 4 launches. [Raw results](../benchmarks/results/fa4-b200.json).
 
 | Heads × length | Mask | Corpuscle | Authors' FA4 | PyTorch | Share of authors' |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -65,14 +65,14 @@ TFLOP/s for the BF16 forward pass with head dimension 128, counting 4·heads·le
 | 8 × 32,768 | none | 1,195 | 1,384 | 400 | 86% |
 | 8 × 32,768 | causal | 1,156 | 1,425 | 345 | 81% |
 
-- Run it with `python fa4_compare.py`. On these inputs the two FA4 kernels' outputs differed by at most 0.0039.
+- Run it with `python benchmarks/fa4_compare.py`. On these inputs the two FA4 kernels' outputs differed by at most 0.0039.
 - Compare the long sequences. At 32 × 2,048 a launch takes about 70 µs and the authors' kernel measured 775 to 1,140 TFLOP/s in different runs. Their timing includes the Python call that launches it.
 - Both element types pass 20 cases against a float64 reference: partial tiles, no keys, different query and key lengths, rows whose maximum keeps rising or falling, and causal masks.
 - What helped most: issuing multiplies from one elected lane of a warp, which removed a compiler-generated loop around each multiply, and starting the scores for tile t + 2 as soon as tile t's were copied out of tensor memory.
 
 ## CuTe DSL comparison on the RTX 3060
 
-The [CuTe implementation](../cute_vector.py) matches the Blood FP32 kernel's layout, unrolling and tail checks. [The paired harness](../compare_cute.py) loads both cubins via the same CUDA Driver API. This compares the generated GPU programs. It excludes Python imports, compilation, transfers and application startup.
+The [CuTe implementation](../benchmarks/cute_vector.py) matches the Blood FP32 kernel's layout, unrolling and tail checks. [The paired harness](../benchmarks/compare_cute.py) loads both cubins via the same CUDA Driver API. This compares the generated GPU programs. It excludes Python imports, compilation, transfers and application startup.
 
 | Elements | Blood median (µs) | CuTe median (µs) | Median paired change in Blood time |
 | ---: | ---: | ---: | ---: |
@@ -80,7 +80,7 @@ The [CuTe implementation](../cute_vector.py) matches the Blood FP32 kernel's lay
 | 4,194,304 | 160.87 | 159.18 | +0.45% |
 | 16,777,216 | 641.44 | 634.32 | −0.05% |
 
-Each median pools 90 batches across [run 1](../benchmarks/cute-1.json), [run 2](../benchmarks/cute-2.json) and [run 3](../benchmarks/cute-3.json). Each run uses 30 warm-ups per kernel and 30 paired CUDA-event batches of 50 launches per kernel per size, alternating launch order. The last column takes the median of 100 × (Blood / CuTe − 1) within pairs, so it can differ from the ratio of the two pooled medians. The middle half of the paired differences spans zero at all sizes. Neither kernel consistently won.
+Each median pools 90 batches across [run 1](../benchmarks/results/cute-1.json), [run 2](../benchmarks/results/cute-2.json) and [run 3](../benchmarks/results/cute-3.json). Each run uses 30 warm-ups per kernel and 30 paired CUDA-event batches of 50 launches per kernel per size, alternating launch order. The last column takes the median of 100 × (Blood / CuTe − 1) within pairs, so it can differ from the ratio of the two pooled medians. The middle half of the paired differences spans zero at all sizes. Neither kernel consistently won.
 
 Both kernels passed the same nine correctness cases. Each used 18 registers per thread. Disassembly showed eight global loads, four FP32 adds and four global stores per fully active thread in both kernels. CuTe used its bundled NVVM backend and Corpuscle used LLVM NVPTX plus the local CUDA assembler. These numbers apply to these implementations and this device.
 
@@ -89,7 +89,7 @@ To repeat, open `pixi shell` for the Blood and LLVM tools and use your own Pytho
 ```powershell
 python -m venv build\cute-env
 build\cute-env\Scripts\python -m pip install "nvidia-cutlass-dsl[cu13]==4.9.1" "numpy==2.5.4"
-build\cute-env\Scripts\python compare_cute.py
+build\cute-env\Scripts\python benchmarks\compare_cute.py
 ```
 
 The latest run is saved to `build/comparison.json`. The recorded build times have different boundaries. Blood launches multiple command-line tools, while CuTe compiles in an already-running Python process.
@@ -98,7 +98,7 @@ The latest run is saved to `build/comparison.json`. The recorded build times hav
 
 Windows, RTX 3060, driver 610.88. Each entry is the median of 11 CUDA-event batches of 50 launches after 20 warm-ups. Timing excludes compilation, allocations and host transfers. Effective throughput counts two FP32 reads and one FP32 write per element. It is a logical data rate, not a direct measurement of DRAM traffic.
 
-| FP32 elements | [Run 1](../benchmarks/rtx3060-run1.json) | [Run 2](../benchmarks/rtx3060-run2.json) | Effective GB/s across runs |
+| FP32 elements | [Run 1](../benchmarks/results/rtx3060-run1.json) | [Run 2](../benchmarks/results/rtx3060-run2.json) | Effective GB/s across runs |
 | ---: | ---: | ---: | ---: |
 | 1,048,576 | 41.23 µs | 42.41 µs | 296.7–305.2 |
 | 4,194,304 | 171.75 µs | 179.75 µs | 280.0–293.1 |
@@ -108,9 +108,9 @@ Both runs matched NumPy exactly for all nine input sizes and left the output gua
 
 ### Vector addition on Modal
 
-`python bench.py --modal T4 L4 A100 H100 B200` builds the six targets locally and starts one billed, ephemeral Modal worker per distinct GPU request. Set `MODAL_PROFILE` to select the workspace. Each worker selects the cubin matching device 0 and runs the same checks, warm-ups and timed batches as `python bench.py`. All five GPUs below passed every check at all nine sizes.
+`python benchmarks/bench.py --modal T4 L4 A100 H100 B200` builds the six targets locally and starts one billed, ephemeral Modal worker per distinct GPU request. Set `MODAL_PROFILE` to select the workspace. Each worker selects the cubin matching device 0 and runs the same checks, warm-ups and timed batches as `python benchmarks/bench.py`. All five GPUs below passed every check at all nine sizes.
 
-Median microseconds per launch, by number of elements. The smaller vectors fit in the L2 cache of the larger GPUs. [Raw results](../benchmarks/vector-add-modal.json).
+Median microseconds per launch, by number of elements. The smaller vectors fit in the L2 cache of the larger GPUs. [Raw results](../benchmarks/results/vector-add-modal.json).
 
 | GPU | 1,048,576 | 4,194,304 | 16,777,216 |
 | --- | ---: | ---: | ---: |
@@ -129,10 +129,10 @@ Median microseconds per launch, by number of elements. The smaller vectors fit i
 On Windows x64, install Visual Studio C++ Build Tools with the Windows SDK and set `CUDA_PATH` to a toolkit containing `lib\x64\cuda.lib`. Run from the repository root.
 
 ```powershell
-pixi run python launch_bench.py --rounds 10
+pixi run python benchmarks/launch_bench.py --rounds 10
 ```
 
-This [comparison](../launch_bench.py) builds one cubin for device 0, checks its SHA-256 throughout, builds the release launcher and writes `build/launch.json`. For a standalone rerun with the generated `vector_add.mlir` header and matching `vector_add.cubin` in place, use the following commands.
+This [comparison](../benchmarks/launch_bench.py) builds one cubin for device 0, checks its SHA-256 throughout, builds the release launcher and writes `build/launch.json`. For a standalone rerun with the generated `vector_add.mlir` header and matching `vector_add.cubin` in place, use the following commands.
 
 ```powershell
 Push-Location build
@@ -150,7 +150,7 @@ Each round starts a fresh process for each launcher, reversing the order on alte
 - `cuInit_ms` measures initialization inside the worker. `context_ms` covers retaining the primary context and making it current. `module_load_ms` covers loading the cubin.
 - `driver_setup_ms` spans those three steps through function lookup. All four worker intervals fall within `first_result_ms`.
 
-Medians of ten rounds on the RTX 3060, in milliseconds. [Raw results](../benchmarks/rtx3060-startup.json).
+Medians of ten rounds on the RTX 3060, in milliseconds. [Raw results](../benchmarks/results/rtx3060-startup.json).
 
 | Interval | Blood | Python |
 | --- | ---: | ---: |
@@ -164,7 +164,7 @@ Blood's lead comes from the work around the driver, such as starting the interpr
 
 ### RTX 3060 results
 
-Median CPU enqueue times in microseconds per launch. The percentages measure the reduction relative to Python 3.14.6 using a pre-bound ctypes function with preallocated arguments. [Raw samples and quartiles](../benchmarks/rtx3060-launch.json) include all ten rounds.
+Median CPU enqueue times in microseconds per launch. The percentages measure the reduction relative to Python 3.14.6 using a pre-bound ctypes function with preallocated arguments. [Raw samples and quartiles](../benchmarks/results/rtx3060-launch.json) include all ten rounds.
 
 | Elements | Launches per batch | Blood | Python | Reduction |
 | ---: | ---: | ---: | ---: | ---: |

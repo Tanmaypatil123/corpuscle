@@ -1,6 +1,6 @@
 """Build the Blood generator and compile every kernel for each GPU target in parallel.
 
-python build_kernels.py [--targets sm_80 sm_90a] [--kernels transpose ...] [--out build/kernels]
+python tools/build_kernels.py [--targets sm_80 sm_90a] [--kernels transpose ...] [--out build/kernels]
 --package also writes OUT.zip, which gpu_test.py can run with only an NVIDIA driver, Python and NumPy,
 and build/package, which pyproject.toml puts in the wheel. --ptx-only stops before ptxas, which macOS does not have.
 """
@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import zipfile
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 PASSES = ["--canonicalize", "--cse", "--convert-scf-to-cf", "--convert-cf-to-llvm", "--convert-arith-to-llvm",
           "--convert-nvvm-to-llvm", "--mem2reg", "--reconcile-unrealized-casts", "--canonicalize", "--cse"]
 # Portable targets run everywhere from their generation up. Targets ending in "a" use generation-specific ops.
@@ -102,7 +102,7 @@ def main():
         package = ROOT / "build" / "package"
         shutil.rmtree(package, ignore_errors=True)
         (package / "kernels").mkdir(parents=True)
-        shutil.copy(ROOT / "gpu_test.py", package)
+        shutil.copy(ROOT / "corpuscle" / "gpu_test.py", package)
         for name, target in jobs:
             stem = f"{name}.{target}"
             shutil.copy(out / f"{stem}.cubin", package / "kernels")

@@ -1,6 +1,6 @@
 """Tune a square tensor-core GEMM locally or in one ephemeral Modal container.
 
-python tune.py gemm_mma_f16 sm_86 --local --stages 2 3 --gaps 0 2 4
+python tools/tune.py gemm_mma_f16 sm_86 --local --stages 2 3 --gaps 0 2 4
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -8,9 +8,11 @@ from itertools import product
 import os
 from statistics import median
 import subprocess
+import sys
 
 import build_kernels as build
 
+sys.path.insert(0, str(build.ROOT / "corpuscle"))  # For gpu_test.
 OUT = build.ROOT / "build" / "tune"
 
 
@@ -155,7 +157,7 @@ def main():
         import modal
         app = modal.App("corpuscle-tune")
         image = modal.Image.debian_slim().pip_install("numpy==2.3.5")
-        image = image.add_local_file(build.ROOT / "gpu_test.py", "/root/gpu_test.py")
+        image = image.add_local_file(build.ROOT / "corpuscle" / "gpu_test.py", "/root/gpu_test.py")
         remote = app.function(image=image, gpu=opts.gpu, timeout=300, max_containers=1, serialized=True)(benchmark)
         with modal.enable_output(), app.run():
             samples, winner, check = remote.remote(*args)

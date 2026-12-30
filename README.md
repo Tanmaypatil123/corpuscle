@@ -28,7 +28,7 @@ Corpuscle is an experimental kernel DSL inspired by NVIDIA's [CuTe DSL](https://
 | H100 80GB HBM3 | 1,778 | 8.15 | 438 | 715 | 811 | 88% |
 | B200 | 1,993 | 9.10 | 479 | 1,935 | 2,161 | 90% |
 
-BF16 8192³ products in TFLOP/s, except `gemm_fma`, which is FP32 2048³. The transpose is FP32 8192². cuBLAS is `torch.matmul` on the same GPU in the same container. [Methods and more measurements](docs/benchmarks.md) · [Raw data](benchmarks/kernels.json)
+BF16 8192³ products in TFLOP/s, except `gemm_fma`, which is FP32 2048³. The transpose is FP32 8192². cuBLAS is `torch.matmul` on the same GPU in the same container. [Methods and more measurements](docs/benchmarks.md) · [Raw data](benchmarks/results/kernels.json)
 
 `fa4_bf16` is a FlashAttention-4 forward pass for Blackwell. On a B200 with 32,768 tokens and 8 heads it reaches 1,195 TFLOP/s, against 1,384 for the authors' own kernel and 400 for PyTorch 2.16. With a causal mask that is 1,156, 1,425 and 345. [Details](docs/benchmarks.md#flashattention-4-on-the-b200)
 
@@ -96,7 +96,7 @@ y = cuda.download(dst, np.empty((cols, rows), np.float32))
 assert (y == x.T).all()
 ```
 
-[gpu_test.py](gpu_test.py) shows the arguments of every other kernel.
+[gpu_test.py](corpuscle/gpu_test.py) shows the arguments of every other kernel.
 
 ### Build or change kernels
 
@@ -108,7 +108,7 @@ pixi run build    # compile every kernel into build/kernels
 pixi run test     # test them on your GPU
 ```
 
-The first run downloads Blood, MLIR, LLVM and `ptxas` into the repository folder, at the versions pinned in [get_blood.py](get_blood.py) and [pixi.lock](pixi.lock). Nothing is installed system-wide. Delete `.pixi` and `.toolchain` to remove it all.
+The first run downloads Blood, MLIR, LLVM and `ptxas` into the repository folder, at the versions pinned in [get_blood.py](tools/get_blood.py) and [pixi.lock](pixi.lock). Nothing is installed system-wide. Delete `.pixi` and `.toolchain` to remove it all.
 
 | Platform | Builds | Also needs |
 | --- | --- | --- |
@@ -118,13 +118,9 @@ The first run downloads Blood, MLIR, LLVM and `ptxas` into the repository folder
 
 NVIDIA has no `ptxas` or driver for macOS, so a Mac can develop kernels but not assemble or run them.
 
-For any other script here, such as the original vector-add example, use `pixi run python`:
+`pixi run bench` builds and times the original vector-add example. Add `--compile-only` to skip the GPU. `pixi task list` shows every command, and `pixi run python <script>` runs any other script with the tools on PATH.
 
-```sh
-pixi run python bench.py --all-targets
-```
-
-`bench.py --compile-only` skips the GPU. The [native Blood launcher](docs/benchmarks.md#native-blood-vs-python-launch-overhead) also needs `cuda.lib` from the CUDA toolkit.
+The [native Blood launcher](docs/benchmarks.md#native-blood-vs-python-launch-overhead) also needs `cuda.lib` from the CUDA toolkit.
 
 <details>
 <summary><b>Test on cloud GPUs with Modal</b></summary>
@@ -134,7 +130,7 @@ This needs a [Modal](https://modal.com) account and starts billed GPU containers
 ```sh
 pip install modal numpy
 export MODAL_PROFILE=your-profile    # PowerShell: $env:MODAL_PROFILE = "your-profile"
-python modal_test.py --folders build/kernels --gpus T4 L4 A100 H100 B200
+python tools/modal_test.py --folders build/kernels --gpus T4 L4 A100 H100 B200
 ```
 
 </details>
@@ -145,8 +141,8 @@ python modal_test.py --folders build/kernels --gpus T4 L4 A100 H100 B200
 `tune.py` searches for a GEMM's block height, stages, launch order and copy spacing. It interleaves the candidates, drops slow ones early, checks the winner's results and prints the line for `build_kernels.py`. With `--gpu` it starts a billed Modal container and needs the `modal` package.
 
 ```sh
-pixi run python tune.py gemm_mma_f16 sm_86 --local
-pixi run python tune.py gemm_mma_f16 sm_80 --gpu A100
+pixi run tune gemm_mma_f16 sm_86 --local
+pixi run tune gemm_mma_f16 sm_80 --gpu A100
 ```
 
 </details>
@@ -184,17 +180,24 @@ The chain kernels are attention without the softmax. They exist to test those pi
 
 ## Repository map
 
-| Path | Contents |
+```text
+kernel/          The DSL and every kernel, in Blood
+runtime/         Native launcher, in Blood
+corpuscle/       Python package: the wheel's command, launcher and GPU tests
+tools/           Build, tune and test on cloud GPUs
+benchmarks/      Comparisons with CuTe, FlashAttention-4 and Python, with raw results
+docs/            Benchmark methods and design notes
+```
+
+| Look in | For |
 | --- | --- |
-| [kernel/gpu.blood](kernel/gpu.blood) | Typed kernel builder |
-| [kernel/layout.blood](kernel/layout.blood), [tensor.blood](kernel/tensor.blood), [ops.blood](kernel/ops.blood) | Layouts, tensor views and hardware operations |
-| [kernel/kernels.blood](kernel/kernels.blood), [parts.blood](kernel/parts.blood) | Transpose and GEMMs, then softmax and the attention building blocks |
-| [kernel/int8.blood](kernel/int8.blood), [attention.blood](kernel/attention.blood) | INT8 operands and results, and FlashAttention-4 |
-| [runtime/](runtime/main.blood) | Native Blood launcher with streams and general argument lists |
-| [build_kernels.py](build_kernels.py), [gpu_test.py](gpu_test.py), [modal_test.py](modal_test.py), [tune.py](tune.py), [fa4_compare.py](fa4_compare.py) | Build, test, tune, and compare with the FA4 authors' kernel |
-| [corpuscle/](corpuscle/__main__.py), [pyproject.toml](pyproject.toml) | The Python wheel and its command |
-| [pixi.toml](pixi.toml), [get_blood.py](get_blood.py), [ci.yml](.github/workflows/ci.yml) | Toolchain, and the CI that builds, packages and releases |
-| [docs/](docs/benchmarks.md) | [Benchmarks](docs/benchmarks.md) and [design notes](docs/design.md) |
+| [gpu.blood](kernel/gpu.blood) | Typed kernel builder |
+| [layout.blood](kernel/layout.blood), [tensor.blood](kernel/tensor.blood), [ops.blood](kernel/ops.blood) | Layouts, tensor views and hardware operations |
+| [kernels.blood](kernel/kernels.blood), [parts.blood](kernel/parts.blood) | Transpose and GEMMs, then softmax and the attention building blocks |
+| [int8.blood](kernel/int8.blood), [attention.blood](kernel/attention.blood) | INT8 operands and results, and FlashAttention-4 |
+| [main.blood](kernel/main.blood), [build_kernels.py](tools/build_kernels.py) | Where a new kernel gets its name, and the GPUs it is built for |
+| [gpu_test.py](corpuscle/gpu_test.py) | How each kernel is launched and checked |
+| [pixi.toml](pixi.toml), [ci.yml](.github/workflows/ci.yml) | Pinned tools and commands, and the CI that builds and releases |
 
 ## Limits
 

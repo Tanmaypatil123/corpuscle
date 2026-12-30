@@ -17,7 +17,7 @@ ASSETS = {
     ("darwin", "arm64"): ("macos-arm64.tar.gz", "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"),
     ("win32", "x86_64"): ("windows-x86_64.zip", "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb"),
 }
-HOME = Path(__file__).resolve().parent / ".toolchain"
+HOME = Path(__file__).resolve().parents[1] / ".toolchain"
 
 
 def main():
