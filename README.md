@@ -74,7 +74,7 @@ You don't need to install LLVM, MLIR or the CUDA toolkit.
 Install the wheel from the [latest release](https://github.com/Tanmaypatil123/corpuscle/releases). It holds compiled kernels for every GPU generation, and the same file works on Windows and Linux.
 
 ```sh
-pip install https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.0.3/corpuscle-0.0.3-py3-none-any.whl
+pip install https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.0.4/corpuscle-0.0.4-py3-none-any.whl
 corpuscle list    # every kernel and its GPU targets
 corpuscle test    # check and time the ones your GPU supports
 ```
@@ -99,18 +99,18 @@ y = cuda.download(dst, np.empty((cols, rows), np.float32))
 assert (y == x.T).all()
 ```
 
-[gpu_test.py](corpuscle/gpu_test.py) shows the arguments of every other kernel. After v0.0.3 there is a [simpler way](#call-the-kernels-from-python).
+[gpu_test.py](corpuscle/gpu_test.py) shows the arguments of every other kernel. There is also a [simpler way](#call-the-kernels-from-python).
 
 ### Call the kernels from Python
 
-`Device` picks the best kernel for your GPU, works out the grid and frees what it allocates. It is newer than the v0.0.3 wheel, so until the next release run it from a checkout after `pixi run build`.
+`Device` picks the best kernel for your GPU, works out the grid and frees what it allocates. It is in the wheel from v0.0.4 on.
 
 ```python
 import numpy as np
 import corpuscle
 
 a, b = [np.random.rand(1000, 1000).astype(np.float16) for _ in range(2)]
-with corpuscle.Device(kernels="build/kernels") as gpu:
+with corpuscle.Device() as gpu:
     c = gpu.matmul(a, b)                            # NumPy in, NumPy out
     with gpu.upload(a) as x, gpu.upload(b) as y, gpu.empty(c.shape, np.float16) as z:
         gpu.matmul(x, y, out=z)                     # stays on the GPU
@@ -123,7 +123,7 @@ with corpuscle.Device(kernels="build/kernels") as gpu:
 Add the DSL to a project made with `blood new`:
 
 ```sh
-blood pkg add github:Tanmaypatil123/corpuscle@v0.0.3 --path kernel --name corpuscle --caps=.Env,.Stdio
+blood pkg add github:Tanmaypatil123/corpuscle@v0.0.4 --path kernel --name corpuscle --caps=.Env,.Stdio
 ```
 
 This program prints a vector-add kernel as MLIR:
@@ -262,7 +262,7 @@ docs/            Benchmark methods and design notes
 
 ## Releasing
 
-CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, set the version in [package.blood](kernel/package.blood) and create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the version in the install commands above and in [docs/blood.md](docs/blood.md).
+CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, set the version in [package.blood](kernel/package.blood) and create a release on GitHub with a new tag such as `v0.0.4`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the version in the install commands above and in [docs/blood.md](docs/blood.md).
 
 ## Roadmap
 
