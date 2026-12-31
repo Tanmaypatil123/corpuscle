@@ -25,6 +25,8 @@ blood = { cmd = "python tools/get_blood.py", description = "Download the pinned 
 check = { cmd = "blood check && blood test", cwd = "kernel", depends-on = ["blood"], description = "Check and test the DSL, without a GPU" }
 build = { cmd = "python tools/build_kernels.py", depends-on = ["blood"], description = "Compile every kernel" }
 test = { cmd = "python corpuscle/gpu_test.py build/kernels", description = "Test the compiled kernels on this machine's GPU" }
+check-api = { cmd = "python -m unittest discover tests", description = "Test the Python API's kernel choice, grids and checks, without a GPU" }
+test-api = { cmd = "python tests/gpu_api.py build/kernels", description = "Test the Python API on this machine's GPU" }
 package = { cmd = "python tools/build_kernels.py --package && python -m hatchling build -t wheel", depends-on = ["blood"], description = "Build the wheel and zip" }
 tune = { cmd = "python tools/tune.py", depends-on = ["blood"], description = "Search for the fastest GEMM settings on a GPU" }
 bench = { cmd = "python benchmarks/bench.py", depends-on = ["blood"], description = "Build, check and time the vector-add example" }

@@ -10,7 +10,7 @@
 
 Corpuscle is an experimental kernel DSL inspired by NVIDIA's [CuTe DSL](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_api/cute.html). You describe where tensor elements live and which threads own them. Blood specializes the kernel as it generates it, and MLIR and LLVM lower it to PTX.
 
-- **Fast:** BF16 matrix multiplies reach 88–93% of cuBLAS on L4, A100, H100 and B200.
+- **Fast:** BF16 matrix multiplies reach 90–93% of cuBLAS on L4, A100, H100 and B200.
 - **Built for each generation:** `mma.sync` on Ampere and Ada, WGMMA on Hopper, tcgen05 with two-block clusters on Blackwell.
 - **Tested:** every kernel is checked against a reference on each GPU it targets, from the RTX 3060 to the B200.
 - **Easy to install:** a 0.4 MB wheel runs the kernels with only an NVIDIA driver. To build them, one command fetches the whole toolchain.
@@ -21,14 +21,16 @@ Corpuscle is an experimental kernel DSL inspired by NVIDIA's [CuTe DSL](https://
 
 | GPU | transpose GB/s | gemm_fma | gemm_mma | wgmma or paired tcgen05 | cuBLAS | Share of cuBLAS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| RTX 3060 | 300 | 1.13 | 27 | — | — | — |
-| Tesla T4 | 178 | 0.87 | — | — | — | — |
-| L4 | 227 | 2.16 | 79 | — | 85 | 93% |
-| A100-SXM4-40GB | 807 | 4.72 | 271 | — | 296 | 91% |
-| H100 80GB HBM3 | 1,778 | 8.15 | 438 | 715 | 811 | 88% |
-| B200 | 1,993 | 9.10 | 479 | 1,935 | 2,161 | 90% |
+| RTX 3060 | 294 | 7.6 | 26 | — | — | — |
+| Tesla T4 | 166 | 5.5 | — | — | — | — |
+| L4 | 227 | 13.5 | 81 | — | 87 | 93% |
+| A100-SXM4-40GB | 967 | 16.2 | 269 | — | 294 | 91% |
+| H100 80GB HBM3 | 1,767 | 40 | 435 | 832 | 902 | 92% |
+| B200 | 1,994 | 40 | 469 | 1,941 | 2,159 | 90% |
 
 BF16 8192³ products in TFLOP/s, except `gemm_fma`, which is FP32 2048³. The transpose is FP32 8192². cuBLAS is `torch.matmul` on the same GPU in the same container. [Methods and more measurements](docs/benchmarks.md) · [Raw data](benchmarks/results/kernels.json)
+
+FP8 products reach 1,647 TFLOP/s on the H100 and 3,444 on the B200, about twice the BF16 rate.
 
 `fa4_bf16` is a FlashAttention-4 forward pass for Blackwell. On a B200 with 32,768 tokens and 8 heads it reaches 1,195 TFLOP/s, against 1,384 for the authors' own kernel and 400 for PyTorch 2.16. With a causal mask that is 1,156, 1,425 and 345. [Details](docs/benchmarks.md#flashattention-4-on-the-b200)
 
@@ -97,11 +99,28 @@ y = cuda.download(dst, np.empty((cols, rows), np.float32))
 assert (y == x.T).all()
 ```
 
-[gpu_test.py](corpuscle/gpu_test.py) shows the arguments of every other kernel.
+[gpu_test.py](corpuscle/gpu_test.py) shows the arguments of every other kernel. After v0.0.3 there is a [simpler way](#call-the-kernels-from-python).
+
+### Call the kernels from Python
+
+`Device` picks the best kernel for your GPU, works out the grid and frees what it allocates. It is newer than the v0.0.3 wheel, so until the next release run it from a checkout after `pixi run build`.
+
+```python
+import numpy as np
+import corpuscle
+
+a, b = [np.random.rand(1000, 1000).astype(np.float16) for _ in range(2)]
+with corpuscle.Device(kernels="build/kernels") as gpu:
+    c = gpu.matmul(a, b)                            # NumPy in, NumPy out
+    with gpu.upload(a) as x, gpu.upload(b) as y, gpu.empty(c.shape, np.float16) as z:
+        gpu.matmul(x, y, out=z)                     # stays on the GPU
+```
+
+`transpose` and `softmax` work the same way, and `view` wraps memory that PyTorch or CuPy owns. `uint16` holds BF16 bits. `matmul_fp8(a, bt)` takes E4M3 bits as `uint8`, with b already transposed. [api.py](corpuscle/api.py) documents the rest.
 
 ### Use it from Blood
 
-Add the DSL to a Blood project:
+Add the DSL to a project made with `blood new`:
 
 ```sh
 blood pkg add github:Tanmaypatil123/corpuscle@v0.0.3 --path kernel --name corpuscle --caps=.Env,.Stdio
@@ -127,7 +146,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 ```
 
-`compile_one` in [build_kernels.py](tools/build_kernels.py) shows the commands that turn MLIR into a cubin. `corpuscle.gpu` and `corpuscle.tensor` hold the full builder that the kernels here use.
+[Use Corpuscle from a Blood project](docs/blood.md) goes from an empty folder to a kernel running on your GPU, and covers the finished kernels, versions and common errors.
 
 ### Build or change kernels
 
@@ -182,10 +201,12 @@ pixi run tune gemm_mma_f16 sm_80 --gpu A100
 | Kernel | Targets | Hardware used |
 | --- | --- | --- |
 | `transpose` | sm_75 and later | Shared-memory tile |
-| `gemm_fma` | sm_75 and later | FP32 multiply-add, shared-memory tiles |
+| `gemm_fma` | sm_75 and later | FP32 multiply-add, 8 × 8 accumulators per thread, double-buffered shared memory |
 | `gemm_mma_f16`, `gemm_mma_bf16` | sm_80 and later | `mma.sync`, `ldmatrix`, `cp.async` staging, XOR swizzles |
 | `gemm_mma_i8` | sm_80 and later | INT8 inputs and exact INT32 results, through `mma.sync` and `prmt` |
 | `gemm_wgmma_f16`, `gemm_wgmma_bf16` | sm_90a | Warpgroup MMA, TMA copies, mbarrier ring |
+| `gemm_wgmma_fp8` | sm_90a | FP8 E4M3 inputs, FP32 accumulation, BF16 result |
+| `gemm_tcgen05_fp8`, `gemm_tcgen05_pair_fp8` | sm_100a | The same on Blackwell, with one block or two |
 | `gemm_tcgen05_f16`, `gemm_tcgen05_bf16` | sm_100a | tcgen05 MMA, tensor memory, TMA copies, mbarrier ring |
 | `gemm_tcgen05_pair_f16`, `gemm_tcgen05_pair_bf16` | sm_100a | The same with two-block clusters, where one block issues MMAs for both |
 | `transpose_views` | sm_75 and later | `transpose` written with `corpuscle.tensor` views, without address arithmetic |
@@ -232,16 +253,16 @@ docs/            Benchmark methods and design notes
 ## Limits
 
 - This is not all of CuTe. Layouts are static and unsigned, without negative strides, and overlapping or non-injective inputs that CuTe accepts are sometimes rejected.
-- There are no multi-GPU kernels or clusters larger than two blocks, FP8 types, sparse MMA or convolutions.
+- There are no multi-GPU kernels or clusters larger than two blocks, FP8 E5M2, FP8 scaling, sparse MMA or convolutions.
 - `transpose_views` matches the handwritten transpose on the RTX 3060, T4, L4 and A100, and is about 7% slower on H100 and 9% on B200. The GEMMs still compute their own addresses.
 - GEMM needs row-major matrices with 16-byte aligned `a` and `b` and pitches that are multiples of 8. It computes c = a·b, without alpha, beta or transposes.
-- INT8 GEMM needs row pitches that are multiples of 16.
+- INT8 and FP8 GEMMs need row pitches that are multiples of 16. FP8 reads b by columns, so pass it transposed.
 - `fa4` only computes the forward pass, with head dimension 128 and scale 1/√128. Dropout, other masks, grouped heads and gradients are missing, and q·k must stay within 2²⁵. In our measurements it is 4% to 19% slower than the authors' kernel from 8,192 tokens up.
 - Results whose rows are not 16-byte aligned are stored more slowly.
 
 ## Releasing
 
-CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the version in the two install commands above.
+CI checks and compiles every kernel on Linux and Windows, then installs the wheel on several systems. It has no GPU, so run `pixi run test` before a release. To publish one, set the version in [package.blood](kernel/package.blood) and create a release on GitHub with a new tag such as `v0.0.3`, or push the tag. CI builds that version and attaches the wheel and `kernels.zip`. Then update the version in the install commands above and in [docs/blood.md](docs/blood.md).
 
 ## Roadmap
 
@@ -256,7 +277,8 @@ CI checks and compiles every kernel on Linux and Windows, then installs the whee
 - [x] INT8 matrix multiplication
 - [x] One-command toolchain, and a wheel that needs no compiler
 - [ ] Bring the FlashAttention-4 kernel level with the authors' on long sequences.
-- [ ] Add FP8 matrix multiplication for Hopper and Blackwell.
+- [x] FP8 matrix multiplication for Hopper and Blackwell
+- [x] Python API
 
 ## License
 

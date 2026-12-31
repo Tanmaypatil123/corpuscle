@@ -53,9 +53,102 @@ pub fn transpose() -> str fails { corpuscle.layout.LayoutError } {
     k.finish()
 }
 
-// Portable FP32 GEMM. Each block computes a 16x16 tile of c = a*b, one element per thread.
+// Read four consecutive floats with one aligned load.
+fn floats4(mut k: corpuscle.gpu.Kernel, p: corpuscle.gpu.Val) -> Vec<corpuscle.gpu.Val> {
+    let v = k.load(p, .I32x4)
+    let out: Vec<corpuscle.gpu.Val> = []
+    for i in 0..4u64 {
+        let at = k.int(i)
+        let word = k.op(.I32, "llvm.extractelement %v${v.id}[%v${at.id} : i32] : vector<4xi32>")
+        out.push(k.bitcast(word, .F32))
+    }
+    out
+}
+
+// Only read complete aligned words. Fetch any remaining elements separately.
+fn fetch4(mut k: corpuscle.gpu.Kernel, src: corpuscle.gpu.Tensor, row: corpuscle.gpu.Val, col: corpuscle.gpu.Val,
+          rows: corpuscle.gpu.Val, cols: corpuscle.gpu.Val, more: corpuscle.gpu.Val) -> Vec<corpuscle.gpu.Val> {
+    let z = k.zero(.F32)
+    let buf: Vec<corpuscle.gpu.Reg> = []
+    for _i in 0..4u64 { buf.push(k.reg(z)) }
+    let r = k.lt(row, rows)
+    let c = k.lt(col, cols)
+    let inside = k.and(r, c)
+    let ok = k.and(more, inside)
+    let p = k.at(src, [row, col])
+    let last = k.addi(col, 3)
+    let fits = k.lt(last, cols)
+    let aligned = k.aligned16(p)
+    let word = k.and(aligned, fits)
+    let fast = k.and(ok, word)
+    k.when(fast) { mut k =>
+        let x = floats4(mut k, p)
+        for i in 0..4u64 { k.set(buf[i], x[i]) }
+    }
+    let slow = k.xor(ok, fast)
+    k.when(slow) { mut k =>
+        for i in 0..4u64 {
+            let j = k.addi(col, i)
+            let valid = k.lt(j, cols)
+            k.when(valid) { mut k =>
+                let q = k.offset_by(p, i * 4)
+                let v = k.load(q, .F32)
+                k.set(buf[i], v)
+            }
+        }
+    }
+    let out: Vec<corpuscle.gpu.Val> = []
+    for x in buf { out.push(k.get(x)) }
+    out
+}
+
+fn fragment8(mut k: corpuscle.gpu.Kernel, base: corpuscle.gpu.Val, step: u64, pitch: u64, half: u64) -> Vec<corpuscle.gpu.Val> {
+    let out: Vec<corpuscle.gpu.Val> = []
+    for i in 0..2u64 {
+        let p = k.offset_by(base, (step * pitch + i * half) * 4)
+        for x in floats4(mut k, p) { out.push(x) }
+    }
+    out
+}
+
+// Each thread updates an 8x8 outer product in four 4x4 quadrants.
+fn outer8(mut k: corpuscle.gpu.Kernel, a: [corpuscle.gpu.Val], b: [corpuscle.gpu.Val], acc: [corpuscle.gpu.Reg]) {
+    for i in 0..8u64 {
+        for j in 0..8u64 {
+            let r = acc[i * 8 + j]
+            let old = k.get(r)
+            let next = k.fma(a[i], b[j], old)
+            k.set(r, next)
+        }
+    }
+}
+
+// The two groups of four on each axis are half a tile apart.
+fn store8(mut k: corpuscle.gpu.Kernel, tc: corpuscle.gpu.Tensor, r0: corpuscle.gpu.Val, c0: corpuscle.gpu.Val,
+          m: corpuscle.gpu.Val, n: corpuscle.gpu.Val, height: u64, width: u64, acc: [corpuscle.gpu.Reg]) {
+    for i in 0..8u64 {
+        let gr = k.addi(r0, i / 4 * (height / 2) + i % 4)
+        let inside = k.lt(gr, m)
+        k.when(inside) { mut k =>
+            for j in 0..8u64 {
+                let gc = k.addi(c0, j / 4 * (width / 2) + j % 4)
+                let valid = k.lt(gc, n)
+                k.when(valid) { mut k =>
+                    let p = k.at(tc, [gr, gc])
+                    let v = k.get(acc[i * 8 + j])
+                    k.store(p, v)
+                }
+            }
+        }
+    }
+}
+
+// Portable FP32 GEMM. A warp covers two groups of rows and sixteen groups of columns.
 pub fn gemm_fma() -> str fails { corpuscle.layout.LayoutError } {
-    let k = corpuscle.gpu.kernel("gemm_fma", 256, 16, 16)
+    let height = 64u64
+    let width = 128u64
+    let block = height * width / 64
+    let k = corpuscle.gpu.kernel("gemm_fma", block, height, width)
     let a = k.param(.Global)
     let b = k.param(.Global)
     let c = k.param(.Global)
@@ -66,64 +159,94 @@ pub fn gemm_fma() -> str fails { corpuscle.layout.LayoutError } {
     let ldb = k.param(.I32)
     let ldc = k.param(.I32)
     let one = k.int(1)
-    let square = corpuscle.layout.row_major(corpuscle.layout.ints([16, 16]))?
     let ta = corpuscle.gpu.tensor(a, .F32, [lda, one])
     let tb = corpuscle.gpu.tensor(b, .F32, [ldb, one])
     let tc = corpuscle.gpu.tensor(c, .F32, [ldc, one])
-    let sa = k.shared(16 * 16 * 4)
-    let sb = k.shared(16 * 16 * 4)
-    let shared_a = k.view(sa, .F32, square, corpuscle.gpu.PLAIN)
-    let shared_b = k.view(sb, .F32, square, corpuscle.gpu.PLAIN)
+    // Transpose a so both operands have contiguous groups of four at fixed k.
+    // Padding separates the banks written by even and odd lanes.
+    let pitch = height + 4
+    let sa = k.shared(2 * 8 * pitch * 4)
+    let sb = k.shared(2 * 8 * width * 4)
     let tid = k.tid()
-    let i = k.divi(tid, 16)
-    let j = k.remi(tid, 16)
     let by = k.block_y()
     let bx = k.block_x()
-    let row0 = k.muli(by, 16)
-    let col0 = k.muli(bx, 16)
-    let gi = k.add(row0, i)
-    let gj = k.add(col0, j)
+    let row0 = k.muli(by, height)
+    let col0 = k.muli(bx, width)
+    let y = k.divi(tid, width / 8)
+    let x = k.remi(tid, width / 8)
+    let row = k.muli(y, 4)
+    let col = k.muli(x, 4)
+    let ar = k.divi(tid, 2)
+    let pair = k.remi(tid, 2)
+    let ac = k.muli(pair, 4)
+    let br = k.divi(tid, width / 4)
+    let word = k.remi(tid, width / 4)
+    let bc = k.muli(word, 4)
+    let gc = k.add(col0, bc)
     let z = k.zero(.F32)
-    let acc = k.reg(z)
-    let round = k.addi(depth, 15)
-    let tiles = k.divi(round, 16)
-    k.loop_to(tiles) { mut k, t =>
-        k.barrier()
-        let base = k.muli(t, 16)
-        let ak = k.add(base, j)
-        let bk = k.add(base, i)
-        let xa = k.reg(z)
-        let xb = k.reg(z)
-        let a_row = k.lt(gi, m)
-        let a_col = k.lt(ak, depth)
-        let a_ok = k.and(a_row, a_col)
-        k.when(a_ok) { mut k => let p = k.at(ta, [gi, ak]); let x = k.load(p, .F32); k.set(xa, x) }
-        let b_row = k.lt(bk, depth)
-        let b_col = k.lt(gj, n)
-        let b_ok = k.and(b_row, b_col)
-        k.when(b_ok) { mut k => let p = k.at(tb, [bk, gj]); let x = k.load(p, .F32); k.set(xb, x) }
-        let pa = k.at(shared_a, [i, j])
-        let va = k.get(xa)
-        k.store(pa, va)
-        let pb = k.at(shared_b, [i, j])
-        let vb = k.get(xb)
-        k.store(pb, vb)
-        k.barrier()
-        for s in 0..16u64 {
-            let kk = k.int(s)
-            let p = k.at(shared_a, [i, kk])
-            let q = k.at(shared_b, [kk, j])
-            let x = k.load(p, .F32)
-            let y = k.load(q, .F32)
-            let old = k.get(acc)
-            let next = k.fma(x, y, old)
-            k.set(acc, next)
+    let acc: Vec<corpuscle.gpu.Reg> = []
+    for _i in 0..64u64 { acc.push(k.reg(z)) }
+    let round = k.addi(depth, 7)
+    let tiles = k.divi(round, 8)
+    let trips = k.addi(tiles, 1)
+    let zero = k.int(0)
+    // Fetch tile t while multiplying t - 1. The last trip drains the pipeline.
+    k.loop_to(trips) { mut k, t =>
+        let more = k.lt(t, tiles)
+        let base = k.muli(t, 8)
+        let ak = k.add(base, ac)
+        let bk = k.add(base, br)
+        // Each pass covers one four-float word per thread.
+        let av: Vec<corpuscle.gpu.Val> = []
+        let bv: Vec<corpuscle.gpu.Val> = []
+        let first = k.add(row0, ar)
+        for i in 0..height * 2 / block {
+            let gr = k.addi(first, i * block / 2)
+            for v in fetch4(mut k, ta, gr, ak, m, depth, more) { av.push(v) }
         }
+        for i in 0..width * 2 / block {
+            let gr = k.addi(bk, i * block * 4 / width)
+            for v in fetch4(mut k, tb, gr, gc, depth, n, more) { bv.push(v) }
+        }
+        let slot = k.remi(t, 2)
+        let prev = k.xor(slot, one)
+        let ready = k.lt(zero, t)
+        k.when(ready) { mut k =>
+            let a0 = k.muli(prev, 8 * pitch)
+            let b0 = k.muli(prev, 8 * width)
+            let ai = k.add(a0, row)
+            let bi = k.add(b0, col)
+            let pa = k.offset(sa, ai, .F32)
+            let pb = k.offset(sb, bi, .F32)
+            for s in 0..8u64 {
+                let left = fragment8(mut k, pa, s, pitch, height / 2)
+                let right = fragment8(mut k, pb, s, width, width / 2)
+                outer8(mut k, left, right, acc)
+            }
+        }
+        let a0 = k.muli(slot, 8 * pitch)
+        let b0 = k.muli(slot, 8 * width)
+        let line = k.muli(ac, pitch)
+        let ai = k.add(line, ar)
+        let bi = k.muli(tid, 4)
+        let da = k.add(a0, ai)
+        let db = k.add(b0, bi)
+        for i in 0..av.len() {
+            let off = k.addi(da, i / 4 * (block / 2) + i % 4 * pitch)
+            let p = k.offset(sa, off, .F32)
+            k.store(p, av[i])
+        }
+        for i in 0..bv.len() {
+            let off = k.addi(db, i / 4 * block * 4 + i % 4)
+            let p = k.offset(sb, off, .F32)
+            k.store(p, bv[i])
+        }
+        // Publish this tile and finish all reads before reusing the other slot.
+        k.barrier()
     }
-    let in_r = k.lt(gi, m)
-    let in_c = k.lt(gj, n)
-    let ok = k.and(in_r, in_c)
-    k.when(ok) { mut k => let p = k.at(tc, [gi, gj]); let x = k.get(acc); k.store(p, x) }
+    let r0 = k.add(row0, row)
+    let c0 = k.add(col0, col)
+    store8(mut k, tc, r0, c0, m, n, height, width, acc)
     k.finish()
 }
 
@@ -536,12 +659,15 @@ pub fn mma_peak(ty: corpuscle.gpu.Ty) -> str {
 }
 
 // TMA ring of a Hopper block: staged tiles and, per stage, a full and an empty barrier.
-struct Ring { a: corpuscle.gpu.Val, b: corpuscle.gpu.Val, pipe: corpuscle.gpu.Pipe, map_a: corpuscle.gpu.Val, map_b: corpuscle.gpu.Val, height: u64, panels: u64, rank: corpuscle.gpu.Val }
+struct Ring {
+    a: corpuscle.gpu.Val, b: corpuscle.gpu.Val, pipe: corpuscle.gpu.Pipe, map_a: corpuscle.gpu.Val, map_b: corpuscle.gpu.Val,
+    height: u64, panels: u64, tile_k: u64, rank: corpuscle.gpu.Val,
+}
 const PANEL: u64 = 64 * 128
 const A_TILE: u64 = 128 * 128
 
-// Fill one stage with a's height x 64 tile, in boxes of 128 rows, and b's tile of 64 rows, in
-// panels of 64 columns. In a pair both blocks signal the leader's barrier.
+// Each box has 128-byte rows, 128 for a and 64 for b. FP8 needs both operands
+// K-major, so b is stored as n x k. A pair signals the leader's barrier.
 fn Ring.fill(ring: Ring, mut k: corpuscle.gpu.Kernel, t: corpuscle.gpu.Val, row0: corpuscle.gpu.Val, col0: corpuscle.gpu.Val) {
     let stage = ring.pipe.stage(mut k, t)
     let (slot, full) = (stage.slot, stage.full)
@@ -551,7 +677,7 @@ fn Ring.fill(ring: Ring, mut k: corpuscle.gpu.Kernel, t: corpuscle.gpu.Val, row0
     let bytes = k.cluster * (parts * A_TILE + ring.panels * PANEL)
     k.when(leader) { mut k => k.mbar_expect(full, bytes) }
     let ready = if k.cluster > 1 { k.leader_bar(full) } else { full }
-    let k0 = k.muli(t, 64)
+    let k0 = k.muli(t, ring.tile_k)
     let a_slot = k.muli(slot, parts * A_TILE)
     for p in 0..parts {
         let a_off = k.addi(a_slot, p * A_TILE)
@@ -564,16 +690,36 @@ fn Ring.fill(ring: Ring, mut k: corpuscle.gpu.Kernel, t: corpuscle.gpu.Val, row0
         let b_off = k.addi(slot_off, p * PANEL)
         let db = k.offset(ring.b, b_off, .I8)
         let x = k.addi(col0, p * 64)
-        k.tma_load(db, ring.map_b, [x, k0], ready)
+        if ring.tile_k == 128 {
+            k.tma_load(db, ring.map_b, [k0, x], ready)
+        } else {
+            k.tma_load(db, ring.map_b, [x, k0], ready)
+        }
     }
 }
 
-// Hopper GEMM for sm_90a. Blocks are 128 x 256 x 64, and each of two warpgroups computes 64 x 256.
+// K-major b advances within each row like a. N-major b steps down 16 rows at a time.
+fn Ring.b_step(ring: Ring, mut k: corpuscle.gpu.Kernel, base: corpuscle.gpu.Val, s: u64) -> (corpuscle.gpu.Val, u64) {
+    let along = ring.tile_k == 128
+    let off = k.addi(base, if along { s * 32 } else { s * 16 * 128 })
+    (k.offset(ring.b, off, .I8), if along { 16 } else { PANEL })
+}
+
+fn gemm_suffix(ty: corpuscle.gpu.Ty) -> str {
+    match ty { .E4M3 => "fp8", .BF16 => "bf16", _ => "f16" }
+}
+
+// Round FP32 accumulators once to BF16 for FP8. Both epilogues pack eight 16-bit results per store.
+fn gemm_output(ty: corpuscle.gpu.Ty) -> corpuscle.gpu.Ty {
+    if ty == corpuscle.gpu.Ty.E4M3 { .BF16 } else { ty }
+}
+
+// Hopper GEMM for sm_90a. Blocks are 128 x 256 x (128 bytes), and each of two warpgroups computes 64 x 256.
 // Thread 0 also refills each stage through TMA once both warpgroups release it. The 128 accumulators
 // per thread leave no register file for a separate producer warp. map_a and map_b point to CUtensorMap
-// descriptors with 128-byte swizzle and boxes of 128 rows and 64 rows by 64 columns.
+// descriptors with 128-byte swizzle.
 pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires stages >= 2 && stages <= 4 {
-    let name = if ty == corpuscle.gpu.Ty.BF16 { "gemm_wgmma_bf16" } else { "gemm_wgmma_f16" }
+    let name = "gemm_wgmma_${gemm_suffix(ty)}"
     let k = corpuscle.gpu.kernel(name, 256, 128, 256)
     let map_a = k.param(.Global)
     let map_b = k.param(.Global)
@@ -584,16 +730,18 @@ pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires
     let ldc = k.param(.I32)
     let one = k.int(1)
     let zero = k.int(0)
-    let tc = corpuscle.gpu.tensor(c, ty, [ldc, one])
+    let fp8 = ty == corpuscle.gpu.Ty.E4M3
+    let tile_k = 128 / ty.bytes()
+    let tc = corpuscle.gpu.tensor(c, gemm_output(ty), [ldc, one])
     let ring = Ring {
-        a: k.shared(stages * A_TILE), b: k.shared(stages * 4 * PANEL), pipe: k.pipe(stages), map_a, map_b, height: 128, panels: 4, rank: zero,
+        a: k.shared(stages * A_TILE), b: k.shared(stages * 4 * PANEL), pipe: k.pipe(stages), map_a, map_b, tile_k, height: 128, panels: 4, rank: zero,
     }
     let tid = k.tid()
     let (by, bx) = l2_order(mut k, strip)
     let row0 = k.muli(by, 128)
     let col0 = k.muli(bx, 256)
-    let round = k.addi(depth, 63)
-    let tiles = k.divi(round, 64)
+    let round = k.addi(depth, tile_k - 1)
+    let tiles = k.divi(round, tile_k)
     let driver = k.eq(tid, zero)
     k.when(driver) { mut k =>
         ring.pipe.init(mut k, 2)
@@ -625,27 +773,35 @@ pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires
         let da: Vec<corpuscle.gpu.Val> = []
         let db: Vec<corpuscle.gpu.Val> = []
         for s in 0..4u64 {
-            // k advances along a's 128-byte rows and down b's rows.
+            // A K-major step advances 32 bytes within each swizzled row.
             let a_off = k.addi(a_base, s * 32)
             let pa = k.offset(ring.a, a_off, .I8)
             da.push(k.wgmma_desc(pa, 16))
-            let b_off = k.addi(b_base, s * 16 * 128)
-            let pb = k.offset(ring.b, b_off, .I8)
-            db.push(k.wgmma_desc(pb, PANEL))
+            let (pb, panel) = ring.b_step(mut k, b_base, s)
+            db.push(k.wgmma_desc(pb, panel))
         }
         k.wgmma_fence()
-        k.wgmma(ty, da, db, acc)
+        if fp8 { k.wgmma_kt(ty, da, db, acc) } else { k.wgmma(ty, da, db, acc) }
         k.wgmma_commit()
-        k.wgmma_wait(0)
-        k.when(leader) { mut k => stage.release(mut k) }
-        let ahead = k.addi(t, stages)
-        let more = k.lt(ahead, tiles)
-        let refill = k.and(driver, more)
-        k.when(refill) { mut k =>
-            k.mbar_wait(stage.empty, stage.parity)
-            ring.fill(mut k, ahead, row0, col0)
+        // The multiplies on tile t stay in flight, so the tensor cores never drain between tiles. Every
+        // group before them has finished, so only the stage of tile t - 1 is free for tile t + stages - 1.
+        k.wgmma_wait(1)
+        let started = k.lt(zero, t)
+        k.when(started) { mut k =>
+            let before = k.sub(t, one)
+            let past = ring.pipe.stage(mut k, before)
+            k.when(leader) { mut k => past.release(mut k) }
+            let ahead = k.addi(t, stages - 1)
+            let more = k.lt(ahead, tiles)
+            let refill = k.and(driver, more)
+            k.when(refill) { mut k =>
+                k.mbar_wait(past.empty, past.parity)
+                ring.fill(mut k, ahead, row0, col0)
+            }
         }
     }
+    // The accumulators, and the staged tile that the output reuses, belong to the last tile until here.
+    k.wgmma_wait(0)
     let warp_row = k.muli(warp, 16)
     let own_row = k.add(group_row, warp_row)
     let out = Output { c: tc, m, n, row0, col0, scratch: ring.a, height: 128, width: 256, own_row, own_col: zero }
@@ -653,7 +809,7 @@ pub fn gemm_wgmma(ty: corpuscle.gpu.Ty, stages: u64, strip: u64) -> str requires
     k.finish()
 }
 
-// Blackwell GEMM for sm_100a. Blocks are height x 256 x 64. Thread 0 streams tiles through TMA, thread 32
+// Blackwell GEMM for sm_100a. Blocks are height x 256 x (128 bytes). Thread 0 streams tiles through TMA, thread 32
 // issues tcgen05 MMAs, and tensor memory holds a 128 x 256 accumulator per 128 rows, side by side. A
 // height of 256 reuses each b tile and so reads a third less from L2. Takes the same arguments as
 // gemm_wgmma. With pair, two blocks in a cluster cover twice the rows. Each stages its own rows of a and
@@ -662,7 +818,7 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     requires plan.stages >= 2 && plan.stages <= 4 && (plan.height == 128 || plan.height == 256) {
     let stages = plan.stages
     let parts = plan.height / 128
-    let suffix = if ty == corpuscle.gpu.Ty.BF16 { "bf16" } else { "f16" }
+    let suffix = gemm_suffix(ty)
     let kind = if pair { "pair_" } else { "" }
     let name = "gemm_tcgen05_$kind$suffix"
     let blocks = if pair { 2u64 } else { 1 }
@@ -678,11 +834,13 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     let ldc = k.param(.I32)
     let one = k.int(1)
     let zero = k.int(0)
-    let tc = corpuscle.gpu.tensor(c, ty, [ldc, one])
+    let fp8 = ty == corpuscle.gpu.Ty.E4M3
+    let tile_k = 128 / ty.bytes()
+    let tc = corpuscle.gpu.tensor(c, gemm_output(ty), [ldc, one])
     let block_x = k.block_x()
     let rank = k.remi(block_x, blocks)
     let ring = Ring {
-        a: k.shared(stages * parts * A_TILE), b: k.shared(stages * panels * PANEL), pipe: k.pipe(stages), map_a, map_b, height: plan.height, panels, rank,
+        a: k.shared(stages * parts * A_TILE), b: k.shared(stages * panels * PANEL), pipe: k.pipe(stages), map_a, map_b, tile_k, height: plan.height, panels, rank,
     }
     let done = k.shared(8)
     let cell = k.shared(4)
@@ -695,8 +853,8 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
     let col0 = k.muli(bx, 256)
     let own_cols = k.muli(rank, panels * 64)
     let b_col0 = k.add(col0, own_cols)
-    let round = k.addi(depth, 63)
-    let tiles = k.divi(round, 64)
+    let round = k.addi(depth, tile_k - 1)
+    let tiles = k.divi(round, tile_k)
     let driver = k.eq(tid, zero)
     k.when(driver) { mut k =>
         ring.pipe.init(mut k, 1)
@@ -733,9 +891,8 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
             let a_base = k.muli(slot, parts * A_TILE)
             let b_base = k.muli(slot, panels * PANEL)
             for s in 0..4u64 {
-                let b_off = k.addi(b_base, s * 16 * 128)
-                let pb = k.offset(ring.b, b_off, .I8)
-                let db = k.tcgen05_desc(pb, PANEL)
+                let (pb, panel) = ring.b_step(mut k, b_base, s)
+                let db = k.tcgen05_desc(pb, panel)
                 let step = k.int(s)
                 let later = k.add(t, step)
                 let accumulate = k.lt(zero, later)
@@ -744,7 +901,11 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
                     let pa = k.offset(ring.a, a_off, .I8)
                     let da = k.tcgen05_desc(pa, 16)
                     let d = k.tmem_at(base, zero, p * 256)
-                    k.tcgen05_mma(ty, d, da, db, blocks * 128, 256, accumulate)
+                    if fp8 {
+                        k.tcgen05_mma_kt(ty, d, da, db, blocks * 128, 256, accumulate)
+                    } else {
+                        k.tcgen05_mma(ty, d, da, db, blocks * 128, 256, accumulate)
+                    }
                 }
             }
             // The commit releases this stage to the driver when its MMAs finish.
@@ -769,7 +930,7 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
         let out: Vec<corpuscle.gpu.Val> = []
         for j in 0..32u64 {
             let v = k.select(computed, x[j], blank)
-            out.push(k.narrow(v, ty))
+            out.push(k.narrow(v, tc.ty))
         }
         // Whole aligned rows take 16-byte stores. Two-element stores handle the edges, but writing the
         // full result that way costs more time than computing it.
@@ -784,7 +945,7 @@ pub fn gemm_tcgen05(ty: corpuscle.gpu.Ty, plan: MmaPlan, pair: bool) -> str
             for q in 0..4u64 {
                 let word = k.pack8(out.view_of()[q * 8..q * 8 + 8])
                 let at = k.int(q * 8)
-                let p = k.offset(start, at, ty)
+                let p = k.offset(start, at, tc.ty)
                 k.store(p, word)
             }
         }
