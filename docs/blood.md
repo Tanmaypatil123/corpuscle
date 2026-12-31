@@ -9,12 +9,12 @@ You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 ```sh
 blood new my_kernels
 cd my_kernels
-blood pkg add github:Tanmaypatil123/corpuscle@v0.0.4 --path kernel --name corpuscle --caps=.Env,.Stdio
+blood pkg add github:Tanmaypatil123/corpuscle@v0.0.6 --path kernel --name corpuscle --caps=.Env,.Stdio
 ```
 
 | Part | Why |
 | --- | --- |
-| `@v0.0.4` | The release to use. Those before v0.0.3 do not work as packages |
+| `@v0.0.6` | The release to use. Those before v0.0.3 do not work as packages |
 | `--path kernel` | The package is in the repository's `kernel` folder |
 | `--name corpuscle` | The code refers to itself by this name |
 | `--caps=.Env,.Stdio` | Corpuscle's own command line reads arguments and prints. It gets no file or network access |
@@ -108,7 +108,7 @@ llvm-tools = "23.1.7.*"
 
 [pypi-dependencies]
 nvidia-cuda-nvcc = "==13.1.80"  # ptxas
-corpuscle = { url = "https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.0.4/corpuscle-0.0.4-py3-none-any.whl" }
+corpuscle = { url = "https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.0.6/corpuscle-0.0.6-py3-none-any.whl" }
 ```
 
 The `corpuscle` wheel is here for its launcher. Save this as `run.py`:

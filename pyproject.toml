@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "corpuscle"
-version = "0.0.3"  # CI replaces this with the tag when it publishes a release.
+version = "0.0.6"  # CI replaces this with the tag when it publishes a release.
 description = "Prebuilt NVIDIA GPU kernels written in Blood: GEMMs, FlashAttention-4, softmax and transposes"
 readme = "README.md"
 license = "MIT"

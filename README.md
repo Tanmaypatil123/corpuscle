@@ -74,7 +74,7 @@ You don't need to install LLVM, MLIR or the CUDA toolkit.
 Install the wheel from the [latest release](https://github.com/Tanmaypatil123/corpuscle/releases). It holds compiled kernels for every GPU generation, and the same file works on Windows and Linux.
 
 ```sh
-pip install https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.0.4/corpuscle-0.0.4-py3-none-any.whl
+pip install https://github.com/Tanmaypatil123/corpuscle/releases/download/v0.0.6/corpuscle-0.0.6-py3-none-any.whl
 corpuscle list    # every kernel and its GPU targets
 corpuscle test    # check and time the ones your GPU supports
 ```
@@ -123,7 +123,7 @@ with corpuscle.Device() as gpu:
 Add the DSL to a project made with `blood new`:
 
 ```sh
-blood pkg add github:Tanmaypatil123/corpuscle@v0.0.4 --path kernel --name corpuscle --caps=.Env,.Stdio
+blood pkg add github:Tanmaypatil123/corpuscle@v0.0.6 --path kernel --name corpuscle --caps=.Env,.Stdio
 ```
 
 This program prints a vector-add kernel as MLIR:

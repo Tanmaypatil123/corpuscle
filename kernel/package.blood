@@ -1,5 +1,5 @@
 Package {
     name: "corpuscle"
-    version: "0.0.3"
+    version: "0.0.6"
     entry: "corpuscle.main"
 }
