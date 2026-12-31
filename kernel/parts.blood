@@ -3,7 +3,8 @@ namespace corpuscle.kernels
 // Small kernels that exercise the pieces an attention kernel is made of.
 
 // Softmax of each row of an m x n FP32 matrix. Scores of -infinity are masked, and a fully masked row gives
-// zeros. A warp owns a row and makes three passes over it.
+// zeros. A warp owns a row. Rows up to 1024 elements cache in shared memory for a single global read and a
+// single exp2 per element; longer rows use two-pass online softmax.
 pub fn softmax() -> str {
     let k = corpuscle.gpu.kernel("softmax", 256, 8, 1)
     let x = k.param(.Global)
@@ -15,6 +16,9 @@ pub fn softmax() -> str {
     let one = k.int(1)
     let tx = corpuscle.gpu.tensor(x, .F32, [ldx, one])
     let ty = corpuscle.gpu.tensor(y, .F32, [ldy, one])
+    // 8 warps * 1024 floats = 32 KB shared cache for single-pass rows.
+    let cache_cols = 1024u64
+    let smem = k.shared(8 * cache_cols * 4)
     let tid = k.tid()
     let lane = k.remi(tid, 32)
     let warp = k.divi(tid, 32)
@@ -23,47 +27,86 @@ pub fn softmax() -> str {
     let row = k.add(row0, warp)
     let ours = k.lt(row, m)
     k.when(ours) { mut k =>
-        let low = k.real("0xFF800000")
+        let low = k.neg_inf()
         let none = k.zero(.F32)
         // exp(x) = 2^(x * log2(e))
         let scale = k.real("1.44269504")
-        let top = k.reg(low)
-        k.loop(lane, n, 32) { mut k, col =>
-            let p = k.at(tx, [row, col])
-            let v = k.load(p, .F32)
-            let old = k.get(top)
-            let new = k.fmax(old, v)
-            k.set(top, new)
-        }
-        let mine = k.get(top)
-        let highest = k.warp_reduce(.Max, mine, 32)
-        let some = k.flt(low, highest)
-        let peak = k.select(some, highest, none)
-        let sum = k.reg(none)
-        k.loop(lane, n, 32) { mut k, col =>
-            let p = k.at(tx, [row, col])
-            let v = k.load(p, .F32)
-            let d = k.fsub(v, peak)
-            let e = k.fmul(d, scale)
-            let w = k.exp2(e)
-            let old = k.get(sum)
-            let new = k.fadd(old, w)
-            k.set(sum, new)
-        }
-        let part = k.get(sum)
-        let total = k.warp_reduce(.Add, part, 32)
-        let raw = k.rcp(total)
-        let inverse = k.select(some, raw, none)
-        k.loop(lane, n, 32) { mut k, col =>
-            let p = k.at(tx, [row, col])
-            let v = k.load(p, .F32)
-            let d = k.fsub(v, peak)
-            let e = k.fmul(d, scale)
-            let w = k.exp2(e)
-            let out = k.fmul(w, inverse)
-            let q = k.at(ty, [row, col])
-            k.store(q, out)
-        }
+        let limit = k.int(cache_cols)
+        let fits = k.le(n, limit)
+        k.when_else(fits, { mut k =>
+            let base = k.muli(warp, cache_cols)
+            let buf = k.offset(smem, base, .F32)
+            let top = k.reg(low)
+            k.loop(lane, n, 32) { mut k, col =>
+                let p = k.at(tx, [row, col])
+                let v = k.load(p, .F32)
+                let s = k.offset(buf, col, .F32)
+                k.store(s, v)
+                let old = k.get(top)
+                k.set(top, k.fmax(old, v))
+            }
+            let highest = k.warp_reduce(.Max, k.get(top), 32)
+            let some = k.flt(low, highest)
+            let peak = k.select(some, highest, none)
+            let sum = k.reg(none)
+            k.loop(lane, n, 32) { mut k, col =>
+                let s = k.offset(buf, col, .F32)
+                let v = k.load(s, .F32)
+                let d = k.fsub(v, peak)
+                let e = k.fmul(d, scale)
+                let w = k.exp2(e)
+                k.store(s, w)
+                let old = k.get(sum)
+                k.set(sum, k.fadd(old, w))
+            }
+            let total = k.warp_reduce(.Add, k.get(sum), 32)
+            let raw = k.rcp(total)
+            let inverse = k.select(some, raw, none)
+            k.loop(lane, n, 32) { mut k, col =>
+                let s = k.offset(buf, col, .F32)
+                let w = k.load(s, .F32)
+                let out = k.fmul(w, inverse)
+                let q = k.at(ty, [row, col])
+                k.store(q, out)
+            }
+        }, { mut k =>
+            // Two-pass online softmax for wide rows (> 1024 columns).
+            let top = k.reg(low)
+            let sum = k.reg(none)
+            k.loop(lane, n, 32) { mut k, col =>
+                let p = k.at(tx, [row, col])
+                let v = k.load(p, .F32)
+                let old_m = k.get(top)
+                let new_m = k.fmax(old_m, v)
+                let active = k.flt(low, new_m)
+                let safe_m = k.select(active, new_m, none)
+                let drop = k.fmul(k.fsub(old_m, safe_m), scale)
+                let shrink = k.exp2(drop)
+                let term = k.exp2(k.fmul(k.fsub(v, safe_m), scale))
+                let new_d = k.fma(k.get(sum), shrink, term)
+                k.set(top, new_m)
+                k.set(sum, new_d)
+            }
+            let mine_m = k.get(top)
+            let highest = k.warp_reduce(.Max, mine_m, 32)
+            let some = k.flt(low, highest)
+            let peak = k.select(some, highest, none)
+            let adj = k.exp2(k.fmul(k.fsub(mine_m, peak), scale))
+            let part = k.fmul(k.get(sum), adj)
+            let total = k.warp_reduce(.Add, part, 32)
+            let raw = k.rcp(total)
+            let inverse = k.select(some, raw, none)
+            k.loop(lane, n, 32) { mut k, col =>
+                let p = k.at(tx, [row, col])
+                let v = k.load(p, .F32)
+                let d = k.fsub(v, peak)
+                let e = k.fmul(d, scale)
+                let w = k.exp2(e)
+                let out = k.fmul(w, inverse)
+                let q = k.at(ty, [row, col])
+                k.store(q, out)
+            }
+        })
     }
     k.finish()
 }

@@ -1,6 +1,7 @@
 namespace corpuscle.kernels
 
-// Out-of-place transpose through a shared-memory tile. a is rows x cols, b is cols x rows, both row-major.
+// Out-of-place transpose through a bank-conflict-free swizzled shared-memory tile.
+// a is rows x cols, b is cols x rows, both row-major.
 pub fn transpose() -> str fails { corpuscle.layout.LayoutError } {
     let k = corpuscle.gpu.kernel("transpose", 256, 32, 32)
     let a = k.param(.Global)
@@ -11,7 +12,7 @@ pub fn transpose() -> str fails { corpuscle.layout.LayoutError } {
     let src = corpuscle.gpu.tensor(a, .F32, [cols, one])
     let dst = corpuscle.gpu.tensor(b, .F32, [rows, one])
     let smem = k.shared(32 * 32 * 4)
-    let tile = k.view(smem, .F32, corpuscle.layout.row_major(corpuscle.layout.ints([32, 32]))?, corpuscle.gpu.PLAIN)
+    let tile = k.view(smem, .F32, corpuscle.layout.row_major(corpuscle.layout.ints([32, 32]))?, corpuscle.layout.swizzle_transpose_32())
     let tid = k.tid()
     let lane = k.remi(tid, 32)
     let group = k.divi(tid, 32)
@@ -19,37 +20,74 @@ pub fn transpose() -> str fails { corpuscle.layout.LayoutError } {
     let by = k.block_y()
     let row0 = k.muli(by, 32)
     let col0 = k.muli(bx, 32)
-    for step in 0..4u64 {
-        // Lanes read along a row.
-        let r = k.addi(group, step * 8)
-        let gr = k.add(row0, r)
+    let row_end = k.addi(row0, 32)
+    let col_end = k.addi(col0, 32)
+    let full_r = k.le(row_end, rows)
+    let full_c = k.le(col_end, cols)
+    let interior = k.and(full_r, full_c)
+    k.when_else(interior, { mut k =>
+        // Issue all 4 global loads before storing to shared memory to hide DRAM latency.
         let gc = k.add(col0, lane)
-        let in_r = k.lt(gr, rows)
-        let in_c = k.lt(gc, cols)
-        let ok = k.and(in_r, in_c)
-        k.when(ok) { mut k =>
+        let vals: Vec<corpuscle.gpu.Val> = []
+        for step in 0..4u64 {
+            let r = k.addi(group, step * 8)
+            let gr = k.add(row0, r)
             let from = k.at(src, [gr, gc])
-            let x = k.load(from, .F32)
+            vals.push(k.load(from, .F32))
+        }
+        for step in 0..4u64 {
+            let r = k.addi(group, step * 8)
             let to = k.at(tile, [r, lane])
-            k.store(to, x)
+            k.store(to, vals[step])
         }
-    }
+    }, { mut k =>
+        for step in 0..4u64 {
+            let r = k.addi(group, step * 8)
+            let gr = k.add(row0, r)
+            let gc = k.add(col0, lane)
+            let in_r = k.lt(gr, rows)
+            let in_c = k.lt(gc, cols)
+            let ok = k.and(in_r, in_c)
+            k.when(ok) { mut k =>
+                let from = k.at(src, [gr, gc])
+                let x = k.load(from, .F32)
+                let to = k.at(tile, [r, lane])
+                k.store(to, x)
+            }
+        }
+    })
     k.barrier()
-    for step in 0..4u64 {
-        // Lanes write along a row of the output, which is a column of the tile.
-        let c = k.addi(group, step * 8)
+    k.when_else(interior, { mut k =>
         let gr = k.add(row0, lane)
-        let gc = k.add(col0, c)
-        let in_r = k.lt(gr, rows)
-        let in_c = k.lt(gc, cols)
-        let ok = k.and(in_r, in_c)
-        k.when(ok) { mut k =>
+        let vals: Vec<corpuscle.gpu.Val> = []
+        for step in 0..4u64 {
+            let c = k.addi(group, step * 8)
             let from = k.at(tile, [lane, c])
-            let x = k.load(from, .F32)
-            let to = k.at(dst, [gc, gr])
-            k.store(to, x)
+            vals.push(k.load(from, .F32))
         }
-    }
+        for step in 0..4u64 {
+            let c = k.addi(group, step * 8)
+            let gc = k.add(col0, c)
+            let to = k.at(dst, [gc, gr])
+            k.store(to, vals[step])
+        }
+    }, { mut k =>
+        for step in 0..4u64 {
+            // Lanes write along a row of the output, which is a column of the tile.
+            let c = k.addi(group, step * 8)
+            let gr = k.add(row0, lane)
+            let gc = k.add(col0, c)
+            let in_r = k.lt(gr, rows)
+            let in_c = k.lt(gc, cols)
+            let ok = k.and(in_r, in_c)
+            k.when(ok) { mut k =>
+                let from = k.at(tile, [lane, c])
+                let x = k.load(from, .F32)
+                let to = k.at(dst, [gc, gr])
+                k.store(to, x)
+            }
+        }
+    })
     k.finish()
 }
 
@@ -313,9 +351,9 @@ fn l2_order(mut k: corpuscle.gpu.Kernel, strip: u64) -> (corpuscle.gpu.Val, corp
     let bx = k.divi(block_x, k.cluster)
     let by = k.block_y()
     if strip == 0 { return (by, bx) }
-    let blocks_x = k.op(.I32, "nvvm.read.ptx.sreg.nctaid.x : i32")
+    let blocks_x = k.blocks_x()
     let nx = k.divi(blocks_x, k.cluster)
-    let ny = k.op(.I32, "nvvm.read.ptx.sreg.nctaid.y : i32")
+    let ny = k.blocks_y()
     let line = k.mul(by, nx)
     let id = k.add(line, bx)
     let strips = k.divi(nx, strip)

@@ -1,0 +1,140 @@
+namespace corpuscle.tests
+
+test "constants are hoisted once at function entry and deduplicated" {
+    let k = corpuscle.gpu.kernel("const_hoist", 128, 1, 128)
+    let x = k.param(.Global)
+    let n = k.param(.I32)
+    let tid = k.tid()
+    k.when(k.lt(tid, n)) { mut k =>
+        let a = k.int(42)
+        let b = k.int(42)
+        let c = k.real("1.5")
+        let d = k.real("1.5")
+        let sum = k.add(a, b)
+        let p = k.offset(x, sum, .F32)
+        k.store(p, k.fadd(c, d))
+    }
+    let ir = k.finish()
+    // Each constant appears exactly once, before the scf.if region.
+    assert ir.split("arith.constant 42 : i32").len() == 2
+    assert ir.split("arith.constant 1.5 : f32").len() == 2
+    assert ir.find("arith.constant 42 : i32")? < ir.find("scf.if")?
+    assert ir.find("arith.constant 1.5 : f32")? < ir.find("scf.if")?
+}
+
+test "algebraic identities and power-of-two strength reduction" {
+    let k = corpuscle.gpu.kernel("strength", 128, 1, 128)
+    let p = k.param(.Global)
+    let n = k.param(.I32)
+    let same_add = k.addi(n, 0)
+    let same_sub = k.subi(n, 0)
+    let same_mul = k.muli(n, 1)
+    let same_div = k.divi(n, 1)
+    let same_ptr = k.offset_by(p, 0)
+    assert same_add.id == n.id && same_sub.id == n.id && same_mul.id == n.id
+    assert same_div.id == n.id && same_ptr.id == p.id
+    let shl = k.muli(n, 16)
+    let shr = k.divi(shl, 32)
+    let rem = k.remi(shr, 64)
+    let q = k.offset(same_ptr, rem, .I32)
+    k.store(q, rem)
+    let ir = k.finish()
+    assert ir.contains("arith.shli") && ir.contains("arith.shrui") && ir.contains("arith.andi")
+    assert !ir.contains("arith.muli") && !ir.contains("arith.divui") && !ir.contains("arith.remui")
+}
+
+test "structured control flow, math activations, vector ops, block reduce, and atomics" {
+    let k = corpuscle.gpu.kernel("rich_ops", 256, 1, 256)
+    let src = k.param(.Global)
+    let dst = k.param(.Global)
+    let counter = k.param(.Global)
+    let n = k.param(.I32)
+    let tid = k.tid()
+    let _lane = k.lane_id()
+    let _warp = k.warp_id()
+    let _by = k.blocks_y()
+    let _bz = k.blocks_z()
+    let cond = k.lt(tid, n)
+    k.when_else(cond, { mut k =>
+        let xs = k.load4_f32(k.offset(src, k.muli(tid, 4), .F32))
+        let a = k.relu(k.rsqrt(k.fabs(xs[0])))
+        let b = k.silu(xs[1])
+        let c = k.gelu(xs[2])
+        let d = k.fadd(k.sin_approx(xs[3]), k.cos_approx(xs[3]))
+        k.store4_f32(k.offset(dst, k.muli(tid, 4), .F32), [a, b, c, d])
+    }, { mut k =>
+        let _ = k.atomic_add(counter, k.int(1))
+        let _ = k.atomic_max_i32(counter, tid)
+        let _ = k.atomic_min_i32(counter, tid)
+        let _ = k.atomic_cas_i32(counter, k.int(0), k.int(1))
+    })
+    let reduced = k.block_reduce(.Add, k.to_float(tid))
+    let _ = k.warp_shfl_down(reduced, 1)
+    let _ = k.warp_shfl_up(reduced, 1)
+    let _ = k.warp_shfl_idx(reduced, k.int(0))
+    let _ = k.warp_all(cond)
+    let _ = k.warp_ballot(cond)
+    let i = k.reg(k.int(0))
+    k.while_do({ mut k => k.lt(k.get(i), k.int(4)) }, { mut k => k.set(i, k.addi(k.get(i), 1)) })
+    let ir = k.finish()
+    assert ir.contains("} else {")
+    assert ir.contains("scf.while")
+    assert ir.contains("vector<4xf32>")
+    assert ir.contains("rsqrt.approx.ftz.f")
+    assert ir.contains("tanh.approx.f32")
+    assert ir.contains("llvm.atomicrmw add")
+    assert ir.contains("llvm.cmpxchg")
+    assert ir.contains("nvvm.vote.sync ballot")
+}
+
+test "swizzle presets are valid and transpose_32 eliminates bank conflicts" {
+    assert corpuscle.layout.swizzle_128b(2) == corpuscle.layout.swizzle(3, 3, 3)
+    assert corpuscle.layout.swizzle_128b(1) == corpuscle.layout.swizzle(3, 4, 3)
+    assert corpuscle.layout.swizzle_64b(2) == corpuscle.layout.swizzle(2, 3, 3)
+    assert corpuscle.layout.swizzle_32b(4) == corpuscle.layout.swizzle(1, 2, 3)
+    let sw = corpuscle.layout.swizzle_transpose_32()
+    // Every row write and every column read hits 32 distinct banks (0..31).
+    for r in 0..32u64 {
+        let row_banks = Set.new<u64>()
+        let col_banks = Set.new<u64>()
+        for c in 0..32u64 {
+            assert row_banks.insert(sw.at(r * 32 + c) % 32)
+            assert col_banks.insert(sw.at(c * 32 + r) % 32)
+        }
+        assert row_banks.len() == 32 && col_banks.len() == 32
+    }
+}
+
+test "strided 3D tensor views and Fragment combinators" {
+    let k = corpuscle.gpu.kernel("strided_frag", 64, 8, 8)
+    let ptr = k.param(.Global)
+    let s_batch = k.param(.I32)
+    let s_row = k.param(.I32)
+    let b = k.block_z()
+    let tid = k.tid()
+    let v = corpuscle.tensor.strided(mut k, ptr, .F32, [16, 8, 8], [.Some(s_batch), .Some(s_row), .None])?
+    let sliced = corpuscle.tensor.slice(mut k, v, [.Fixed(b), .Keep, .Keep])?
+    let threads = corpuscle.layout.row_major(corpuscle.layout.ints([8, 8]))?
+    let part = corpuscle.tensor.local_partition(mut k, sliced, threads, tid)?
+    let fa = corpuscle.tensor.make_like(mut k, part)?
+    let fb = corpuscle.tensor.make_like(mut k, part)?
+    corpuscle.tensor.copy_elements(mut k, part, fa)?
+    let two = k.real("2.0")
+    fb.fill(mut k, two)
+    fa.map(mut k) { mut k, x => k.silu(x) }
+    fa.map2(mut k, fb) { mut k, x, y => k.fmul(x, y) }
+    let _sum = fa.reduce(mut k, .Add)
+    let half = fa.cast(mut k, .F16)
+    assert half.len() == fa.len()
+    corpuscle.tensor.copy_elements(mut k, fa, part)?
+    let ir = k.finish()
+    assert ir.contains("ex2.approx.ftz.f") && ir.contains("llvm.fptrunc")
+}
+
+test "new nn kernels emit expected headers" {
+    assert corpuscle.kernels.rmsnorm().starts_with("// kernel=rmsnorm block=256 smem=16512 tile=1x1 cluster=1\n")
+    assert corpuscle.kernels.layernorm().starts_with("// kernel=layernorm block=256 smem=16512 tile=1x1 cluster=1\n")
+    assert corpuscle.kernels.swiglu().starts_with("// kernel=swiglu block=256 smem=0 tile=1x1024 cluster=1\n")
+    assert corpuscle.kernels.rope().starts_with("// kernel=rope block=256 smem=0 tile=8x1 cluster=1\n")
+    assert corpuscle.kernels.gemv_f32().starts_with("// kernel=gemv_f32 block=256 smem=0 tile=8x1 cluster=1\n")
+}

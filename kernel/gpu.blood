@@ -2,19 +2,27 @@ namespace corpuscle.gpu
 
 // Structured GPU kernels. Ops append MLIR (arith, scf, llvm, nvvm); mlir-opt lowers and folds it.
 @derive(Copy, Eq)
-pub enum Ty { I1, I8, I32, I64, E4M3, F16, BF16, F32, F16x2, BF16x2, I32x2, I32x4, Global, Shared, Generic, Tensor }
+pub enum Ty { I1, I8, I32, I64, E4M3, F16, BF16, F32, F16x2, BF16x2, F32x2, F32x4, I32x2, I32x4, Global, Shared, Generic, Tensor }
 pub fn Ty.mlir(t: Ty) -> str {
     match t {
         .I1 => "i1", .I8 | .E4M3 => "i8", .I32 => "i32", .I64 => "i64", .F16 => "f16", .BF16 => "bf16", .F32 => "f32",
-        .F16x2 => "vector<2xf16>", .BF16x2 => "vector<2xbf16>", .I32x2 => "vector<2xi32>", .I32x4 => "vector<4xi32>",
+        .F16x2 => "vector<2xf16>", .BF16x2 => "vector<2xbf16>", .F32x2 => "vector<2xf32>", .F32x4 => "vector<4xf32>",
+        .I32x2 => "vector<2xi32>", .I32x4 => "vector<4xi32>",
         .Global => "!llvm.ptr<1>", .Shared => "!llvm.ptr<3>", .Generic => "!llvm.ptr", .Tensor => "!llvm.ptr<6>",
     }
 }
 pub fn Ty.bytes(t: Ty) -> u64 {
-    match t { .I1 | .I8 | .E4M3 => 1, .F16 | .BF16 => 2, .I32x2 | .I64 | .Global | .Shared | .Generic => 8, .I32x4 => 16, _ => 4 }
+    match t {
+        .I1 | .I8 | .E4M3 => 1, .F16 | .BF16 => 2,
+        .I32x2 | .F32x2 | .I64 | .Global | .Shared | .Generic => 8,
+        .I32x4 | .F32x4 => 16, _ => 4,
+    }
 }
 pub fn Ty.pair(t: Ty) -> Ty {
-    match t { .I32 => .I32x2, .BF16 => .BF16x2, _ => .F16x2 }
+    match t { .I32 => .I32x2, .F32 => .F32x2, .BF16 => .BF16x2, _ => .F16x2 }
+}
+pub fn Ty.scalar(t: Ty) -> Ty {
+    match t { .F16x2 => .F16, .BF16x2 => .BF16, .F32x2 | .F32x4 => .F32, .I32x2 | .I32x4 => .I32, _ => t }
 }
 
 @derive(Copy)
@@ -24,11 +32,15 @@ pub struct Val { id: u64, ty: Ty }
 pub struct Reg { id: u64, ty: Ty }
 
 pub struct Kernel {
-    name: str, block: u64, params: str, globals: str, regs: str, body: str, smem: u64, next: u64, tile_m: u64, tile_n: u64, cluster: u64,
+    name: str, block: u64, params: str, globals: str, consts: str, const_ids: Map<str, u64>,
+    regs: str, body: str, smem: u64, next: u64, tile_m: u64, tile_n: u64, cluster: u64,
 }
 // A launch covers its output with one block of threads, or one cluster, per tile_m x tile_n elements.
 pub fn kernel(name: str, block: u64, tile_m: u64, tile_n: u64) -> Kernel requires block > 0 && block <= 1024 {
-    Kernel { name: name.clone(), block, params: "", globals: "", regs: "", body: "", smem: 0, next: 0, tile_m, tile_n, cluster: 1 }
+    Kernel {
+        name: name.clone(), block, params: "", globals: "", consts: "", const_ids: Map.new<str, u64>(),
+        regs: "", body: "", smem: 0, next: 0, tile_m, tile_n, cluster: 1,
+    }
 }
 pub fn Kernel.fresh(mut k: Kernel) -> u64 {
     let id = k.next
@@ -40,6 +52,14 @@ pub fn Kernel.line(mut k: Kernel, text: str) { k.body.push("    $text\n") }
 pub fn Kernel.op(mut k: Kernel, ty: Ty, text: str) -> Val {
     let id = k.fresh()
     k.line("%v$id = $text")
+    Val { id, ty }
+}
+// Emit a function-entry constant once and reuse its SSA value throughout the kernel.
+pub fn Kernel.const_op(mut k: Kernel, ty: Ty, text: str) -> Val {
+    if k.const_ids.lookup(text) is .Some(id) { return Val { id, ty } }
+    let id = k.fresh()
+    k.consts.push("    %v$id = $text\n")
+    k.const_ids.insert(text.clone(), id)
     Val { id, ty }
 }
 pub fn Kernel.param(mut k: Kernel, ty: Ty) -> Val {
@@ -55,15 +75,38 @@ pub fn Kernel.finish(k: Kernel) -> str {
     // launch paired tcgen05 kernels whose clusters span only y.
     let attrs = if k.cluster > 1 { " attributes {nvvm.cluster_dim = array<i32: ${k.cluster}, 1, 1>}" } else { "" }
     out.push("  llvm.func ptx_kernelcc @${k.name}(${k.params})$attrs {\n    %one = llvm.mlir.constant(1 : i32) : i32\n")
+    out.push(k.consts)
     out.push(k.regs)
     out.push(k.body)
     out.push("    llvm.return\n  }\n}\n")
     out
 }
 
+priv fn log2_exact(n: u64) -> Option<u64> {
+    if n == 0 || (n & (n - 1)) != 0 { return .None }
+    let shift = 0u64
+    let v = n
+    while v > 1 {
+        v >>= 1
+        shift += 1
+    }
+    .Some(shift)
+}
+
 // Constants and arithmetic
-pub fn Kernel.int(mut k: Kernel, n: u64) -> Val { k.op(.I32, "arith.constant $n : i32") }
-pub fn Kernel.zero(mut k: Kernel, ty: Ty) -> Val { k.op(ty, "arith.constant 0.0 : ${ty.mlir()}") }
+pub fn Kernel.int(mut k: Kernel, n: u64) -> Val { k.const_op(.I32, "arith.constant $n : i32") }
+pub fn Kernel.i32(mut k: Kernel, n: i64) -> Val { k.const_op(.I32, "arith.constant $n : i32") }
+pub fn Kernel.u64(mut k: Kernel, n: u64) -> Val { k.const_op(.I64, "arith.constant $n : i64") }
+pub fn Kernel.i64(mut k: Kernel, n: i64) -> Val { k.const_op(.I64, "arith.constant $n : i64") }
+pub fn Kernel.bool(mut k: Kernel, b: bool) -> Val { k.const_op(.I1, if b { "arith.constant true" } else { "arith.constant false" }) }
+pub fn Kernel.zero(mut k: Kernel, ty: Ty) -> Val {
+    match ty {
+        .F16 | .BF16 | .F32 => k.const_op(ty, "arith.constant 0.0 : ${ty.mlir()}"),
+        .I1 => k.bool(false),
+        .I8 | .E4M3 | .I32 | .I64 => k.const_op(ty, "arith.constant 0 : ${ty.mlir()}"),
+        _ => k.const_op(ty, "llvm.mlir.zero : ${ty.mlir()}"),
+    }
+}
 pub fn Kernel.bin(mut k: Kernel, name: str, a: Val, b: Val) -> Val {
     k.op(a.ty, "arith.$name %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
 }
@@ -72,15 +115,65 @@ pub fn Kernel.sub(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("subi", a, b) }
 pub fn Kernel.mul(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("muli", a, b) }
 pub fn Kernel.div(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("divui", a, b) }
 pub fn Kernel.rem(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("remui", a, b) }
+pub fn Kernel.sdiv(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("divsi", a, b) }
+pub fn Kernel.srem(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("remsi", a, b) }
 pub fn Kernel.xor(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("xori", a, b) }
 pub fn Kernel.and(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("andi", a, b) }
 pub fn Kernel.shl(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("shli", a, b) }
 pub fn Kernel.shr(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("shrui", a, b) }
+pub fn Kernel.ashr(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("shrsi", a, b) }
 pub fn Kernel.fadd(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("addf", a, b) }
-pub fn Kernel.addi(mut k: Kernel, a: Val, n: u64) -> Val { let c = k.int(n); k.add(a, c) }
-pub fn Kernel.muli(mut k: Kernel, a: Val, n: u64) -> Val { let c = k.int(n); k.mul(a, c) }
-pub fn Kernel.divi(mut k: Kernel, a: Val, n: u64) -> Val { let c = k.int(n); k.div(a, c) }
-pub fn Kernel.remi(mut k: Kernel, a: Val, n: u64) -> Val { let c = k.int(n); k.rem(a, c) }
+priv fn Kernel.imm(mut k: Kernel, ty: Ty, n: u64) -> Val { if ty == Ty.I64 { k.u64(n) } else { k.int(n) } }
+pub fn Kernel.addi(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 0 { return a }
+    let c = k.imm(a.ty, n)
+    k.add(a, c)
+}
+pub fn Kernel.subi(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 0 { return a }
+    let c = k.imm(a.ty, n)
+    k.sub(a, c)
+}
+pub fn Kernel.shli(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 0 { return a }
+    let c = k.imm(a.ty, n)
+    k.shl(a, c)
+}
+pub fn Kernel.shri(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 0 { return a }
+    let c = k.imm(a.ty, n)
+    k.shr(a, c)
+}
+pub fn Kernel.andi(mut k: Kernel, a: Val, n: u64) -> Val { let c = k.imm(a.ty, n); k.and(a, c) }
+pub fn Kernel.ori(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 0 { return a }
+    let c = k.imm(a.ty, n)
+    k.bin("ori", a, c)
+}
+pub fn Kernel.xori(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 0 { return a }
+    let c = k.imm(a.ty, n)
+    k.xor(a, c)
+}
+pub fn Kernel.muli(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 0 { return k.imm(a.ty, 0) }
+    if n == 1 { return a }
+    if log2_exact(n) is .Some(s) { return k.shli(a, s) }
+    let c = k.imm(a.ty, n)
+    k.mul(a, c)
+}
+pub fn Kernel.divi(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 1 { return a }
+    if log2_exact(n) is .Some(s) { return k.shri(a, s) }
+    let c = k.imm(a.ty, n)
+    k.div(a, c)
+}
+pub fn Kernel.remi(mut k: Kernel, a: Val, n: u64) -> Val {
+    if n == 1 { return k.imm(a.ty, 0) }
+    if log2_exact(n) is .Some(_) { return k.andi(a, n - 1) }
+    let c = k.imm(a.ty, n)
+    k.rem(a, c)
+}
 pub fn Kernel.fma(mut k: Kernel, a: Val, b: Val, c: Val) -> Val {
     let t = a.ty.mlir()
     k.op(a.ty, "llvm.intr.fma(%v${a.id}, %v${b.id}, %v${c.id}) : ($t, $t, $t) -> $t")
@@ -122,9 +215,45 @@ pub fn Kernel.pack(mut k: Kernel, lo: Val, hi: Val) -> Val {
     k.op(ty, "llvm.insertelement %v${hi.id}, %v${v.id}[%v${i1.id} : i32] : ${ty.mlir()}")
 }
 
+pub fn Kernel.unpack2(mut k: Kernel, v: Val) -> (Val, Val) {
+    let elem = v.ty.scalar()
+    let i0 = k.int(0)
+    let i1 = k.int(1)
+    let lo = k.op(elem, "llvm.extractelement %v${v.id}[%v${i0.id} : i32] : ${v.ty.mlir()}")
+    let hi = k.op(elem, "llvm.extractelement %v${v.id}[%v${i1.id} : i32] : ${v.ty.mlir()}")
+    (lo, hi)
+}
+pub fn Kernel.load4_f32(mut k: Kernel, p: Val) -> [Val; 4] {
+    let v = k.load(p, .F32x4)
+    let i0 = k.int(0)
+    let i1 = k.int(1)
+    let i2 = k.int(2)
+    let i3 = k.int(3)
+    [k.op(.F32, "llvm.extractelement %v${v.id}[%v${i0.id} : i32] : vector<4xf32>"),
+     k.op(.F32, "llvm.extractelement %v${v.id}[%v${i1.id} : i32] : vector<4xf32>"),
+     k.op(.F32, "llvm.extractelement %v${v.id}[%v${i2.id} : i32] : vector<4xf32>"),
+     k.op(.F32, "llvm.extractelement %v${v.id}[%v${i3.id} : i32] : vector<4xf32>")]
+}
+pub fn Kernel.store4_f32(mut k: Kernel, p: Val, xs: [Val]) requires xs.len() == 4 {
+    let v = k.op(.F32x4, "llvm.mlir.undef : vector<4xf32>")
+    for i in 0..4u64 {
+        let at = k.int(i)
+        v = k.op(.F32x4, "llvm.insertelement %v${xs[i].id}, %v${v.id}[%v${at.id} : i32] : vector<4xf32>")
+    }
+    k.store(p, v)
+}
+
 pub fn Kernel.long(mut k: Kernel, x: Val) -> Val {
     if x.ty == Ty.I64 { return x }
     k.op(.I64, "arith.extsi %v${x.id} : i32 to i64")
+}
+pub fn Kernel.zext_i64(mut k: Kernel, x: Val) -> Val {
+    if x.ty == Ty.I64 { return x }
+    k.op(.I64, "arith.extui %v${x.id} : i32 to i64")
+}
+pub fn Kernel.trunc_i32(mut k: Kernel, x: Val) -> Val {
+    if x.ty == Ty.I32 { return x }
+    k.op(.I32, "arith.trunci %v${x.id} : ${x.ty.mlir()} to i32")
 }
 
 // Eight 16-bit values as one 16-byte word, for a single wide store.
@@ -141,18 +270,27 @@ pub fn Kernel.pack8(mut k: Kernel, x: [Val]) -> Val requires x.len() == 8 {
 // Whether a global address is a multiple of 16.
 pub fn Kernel.aligned16(mut k: Kernel, p: Val) -> Val {
     let raw = k.op(.I64, "llvm.ptrtoint %v${p.id} : !llvm.ptr<1> to i64")
-    let low = k.op(.I64, "arith.constant 15 : i64")
+    let low = k.u64(15)
     let rest = k.and(raw, low)
-    let zero = k.op(.I64, "arith.constant 0 : i64")
+    let zero = k.u64(0)
     k.eq(rest, zero)
 }
 
 // Threads, control flow and synchronization
 pub fn Kernel.tid(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.tid.x : i32") }
+pub fn Kernel.tid_y(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.tid.y : i32") }
+pub fn Kernel.tid_z(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.tid.z : i32") }
+pub fn Kernel.lane_id(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.laneid : i32") }
+pub fn Kernel.warp_id(mut k: Kernel) -> Val { let t = k.tid(); k.divi(t, 32) }
+pub fn Kernel.block_dim_x(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ntid.x : i32") }
+pub fn Kernel.block_dim_y(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ntid.y : i32") }
+pub fn Kernel.block_dim_z(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ntid.z : i32") }
 pub fn Kernel.block_x(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ctaid.x : i32") }
 pub fn Kernel.block_y(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ctaid.y : i32") }
 pub fn Kernel.block_z(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.ctaid.z : i32") }
 pub fn Kernel.blocks_x(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.nctaid.x : i32") }
+pub fn Kernel.blocks_y(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.nctaid.y : i32") }
+pub fn Kernel.blocks_z(mut k: Kernel) -> Val { k.op(.I32, "nvvm.read.ptx.sreg.nctaid.z : i32") }
 pub fn Kernel.barrier(mut k: Kernel) { k.line("nvvm.barrier") }
 // Wait for every thread of every block in the cluster.
 pub fn Kernel.cluster_barrier(mut k: Kernel) {
@@ -170,6 +308,22 @@ pub fn Kernel.loop_to(mut k: Kernel, n: Val, body: (mut Kernel, Val) -> ()) {
 pub fn Kernel.when(mut k: Kernel, cond: Val, body: (mut Kernel) -> ()) {
     k.line("scf.if %v${cond.id} {")
     body(mut k)
+    k.line("}")
+}
+pub fn Kernel.when_else(mut k: Kernel, cond: Val, yes: (mut Kernel) -> (), no: (mut Kernel) -> ()) {
+    k.line("scf.if %v${cond.id} {")
+    yes(mut k)
+    k.line("} else {")
+    no(mut k)
+    k.line("}")
+}
+pub fn Kernel.while_do(mut k: Kernel, cond: (mut Kernel) -> Val, body: (mut Kernel) -> ()) {
+    k.line("scf.while : () -> () {")
+    let keep = cond(mut k)
+    k.line("scf.condition(%v${keep.id})")
+    k.line("} do {")
+    body(mut k)
+    k.line("scf.yield")
     k.line("}")
 }
 pub fn Kernel.reg(mut k: Kernel, init: Val) -> Reg {
@@ -199,9 +353,14 @@ pub fn Kernel.offset(mut k: Kernel, p: Val, i: Val, ty: Ty) -> Val {
     let t = p.ty.mlir()
     k.op(p.ty, "llvm.getelementptr %v${p.id}[%v${i.id}] : ($t, ${i.ty.mlir()}) -> $t, ${ty.mlir()}")
 }
-pub fn Kernel.offset_by(mut k: Kernel, p: Val, bytes: u64) -> Val { let n = k.int(bytes); k.offset(p, n, .I8) }
-pub fn Kernel.load(mut k: Kernel, p: Val, ty: Ty) -> Val {
-    k.op(ty, "llvm.load %v${p.id} {alignment = ${ty.bytes()} : i64} : ${p.ty.mlir()} -> ${ty.mlir()}")
+pub fn Kernel.offset_by(mut k: Kernel, p: Val, bytes: u64) -> Val {
+    if bytes == 0 { return p }
+    let n = k.int(bytes)
+    k.offset(p, n, .I8)
+}
+pub fn Kernel.load(mut k: Kernel, p: Val, ty: Ty) -> Val { k.load_aligned(p, ty, ty.bytes()) }
+pub fn Kernel.load_aligned(mut k: Kernel, p: Val, ty: Ty, align: u64) -> Val {
+    k.op(ty, "llvm.load %v${p.id} {alignment = $align : i64} : ${p.ty.mlir()} -> ${ty.mlir()}")
 }
 pub fn Kernel.store(mut k: Kernel, p: Val, x: Val) { k.store_unaligned(p, x, x.ty.bytes()) }
 pub fn Kernel.store_unaligned(mut k: Kernel, p: Val, x: Val, align: u64) {

@@ -215,6 +215,66 @@ class Softmax(GpuCase):
         self.close_to(self.gpu.softmax(x), x)
 
 
+class NnKernels(GpuCase):
+    def test_rmsnorm(self):
+        eps = 1e-5
+        for m, n in ((1, 1), (9, 33), (32, 512), (16, 1024)):
+            x = self.rng.standard_normal((m, n), dtype=np.float32)
+            w = self.rng.standard_normal((n,), dtype=np.float32)
+            x64 = x.astype(np.float64)
+            want = x64 / np.sqrt((x64 * x64).mean(1, keepdims=True) + eps) * w.astype(np.float64)
+            np.testing.assert_allclose(self.gpu.rmsnorm(x, w, eps=eps), want, rtol=1e-5, atol=1e-5)
+            with self.gpu.upload(x, n + 3) as mx, self.gpu.upload(w.reshape(1, n)) as mw:
+                np.testing.assert_allclose(self.gpu.rmsnorm(mx, mw, eps=eps, out=mx).numpy(), want, rtol=1e-5, atol=1e-5)
+
+    def test_layernorm(self):
+        eps = 1e-5
+        for m, n in ((1, 1), (9, 33), (16, 512), (4, 4100)):
+            x = (self.rng.standard_normal((m, n)) + 50.0).astype(np.float32)
+            g = self.rng.standard_normal((n,), dtype=np.float32)
+            b = self.rng.standard_normal((n,), dtype=np.float32)
+            x64 = x.astype(np.float64)
+            mean = x64.mean(1, keepdims=True)
+            var = ((x64 - mean) ** 2).mean(1, keepdims=True)
+            want = (x64 - mean) / np.sqrt(var + eps) * g.astype(np.float64) + b.astype(np.float64)
+            np.testing.assert_allclose(self.gpu.layernorm(x, g, b, eps=eps), want, rtol=2e-5, atol=2e-5)
+            with self.gpu.upload(x, n + 3) as mx:
+                np.testing.assert_allclose(self.gpu.layernorm(mx, g, b, eps=eps, out=mx).numpy(), want, rtol=2e-5, atol=2e-5)
+
+    def test_swiglu(self):
+        for shape in ((1, 1), (7, 13), (64, 256)):
+            g = (self.rng.standard_normal(shape) * 3).astype(np.float32)
+            u = self.rng.standard_normal(shape, dtype=np.float32)
+            g64 = g.astype(np.float64)
+            want = (g64 / (1.0 + np.exp(-g64))) * u.astype(np.float64)
+            np.testing.assert_allclose(self.gpu.swiglu(g, u), want, rtol=1e-5, atol=1e-5)
+            with self.gpu.upload(g) as mg, self.gpu.upload(u) as mu:
+                np.testing.assert_allclose(self.gpu.swiglu(mg, mu, out=mg).numpy(), want, rtol=1e-5, atol=1e-5)
+
+    def test_rope(self):
+        for rows, dim, seq_len in ((1, 2, 1), (32, 128, 16), (45, 66, 15)):
+            half = dim // 2
+            x = self.rng.standard_normal((rows, dim), dtype=np.float32)
+            ang = self.rng.uniform(-3.0, 3.0, (seq_len, half)).astype(np.float32)
+            cos_t, sin_t = np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
+            idx = np.arange(rows) % seq_len
+            c64, s64 = cos_t[idx].astype(np.float64), sin_t[idx].astype(np.float64)
+            x0, x1 = x[:, :half].astype(np.float64), x[:, half:].astype(np.float64)
+            want = np.concatenate([x0 * c64 - x1 * s64, x0 * s64 + x1 * c64], axis=1)
+            np.testing.assert_allclose(self.gpu.rope(x, cos_t, sin_t), want, rtol=1e-5, atol=1e-5)
+            with self.gpu.upload(x, dim + 3) as mx:
+                np.testing.assert_allclose(self.gpu.rope(mx, cos_t, sin_t, out=mx).numpy(), want, rtol=1e-5, atol=1e-5)
+
+    def test_gemv(self):
+        for m, k in ((1, 1), (9, 33), (64, 512), (129, 1025)):
+            a = self.rng.standard_normal((m, k), dtype=np.float32)
+            x = self.rng.standard_normal((k,), dtype=np.float32)
+            want = a.astype(np.float64) @ x.astype(np.float64)
+            np.testing.assert_allclose(self.gpu.gemv(a, x), want, rtol=1e-4, atol=1e-4)
+            with self.gpu.upload(a, k + 3) as ma, self.gpu.upload(x.reshape(1, k)) as mx, self.gpu.empty((1, m), np.float32) as my:
+                np.testing.assert_allclose(self.gpu.gemv(ma, mx, out=my).numpy().reshape(m), want, rtol=1e-4, atol=1e-4)
+
+
 class Resources(GpuCase):
     def calls(self):
         x = self.rng.standard_normal((90, 90), dtype=np.float32)

@@ -1,0 +1,399 @@
+namespace corpuscle.kernels
+
+// Neural-network kernels built with the Blood GPU DSL: RMSNorm, LayerNorm, SwiGLU, RoPE and FP32 GEMV.
+// All five target sm_75 and later.
+
+// RMSNorm over each row of an m x n FP32 matrix: y[r, c] = x[r, c] * rsqrt(mean(x[r, :]^2) + eps) * w[c].
+// One 256-thread block owns one row. Rows up to 4096 elements cache x in shared memory to read x once,
+// using 128-bit vector loads/stores when 16-byte aligned.
+pub fn rmsnorm() -> str {
+    let k = corpuscle.gpu.kernel("rmsnorm", 256, 1, 1)
+    let x = k.param(.Global)
+    let w = k.param(.Global)
+    let y = k.param(.Global)
+    let m = k.param(.I32)
+    let n = k.param(.I32)
+    let ldx = k.param(.I32)
+    let ldy = k.param(.I32)
+    let eps = k.param(.F32)
+    let cache_cols = 4096u64
+    let buf = k.shared(cache_cols * 4)
+    let scratch = k.shared(8 * 4)
+    let row = k.block_y()
+    let ours = k.lt(row, m)
+    k.when(ours) { mut k =>
+        let tid = k.tid()
+        let r64 = k.long(row)
+        let x_row = k.offset(x, k.mul(r64, k.long(ldx)), .F32)
+        let y_row = k.offset(y, k.mul(r64, k.long(ldy)), .F32)
+        let n4 = k.divi(n, 4)
+        let aligned_all = k.and(k.aligned16(x_row), k.and(k.aligned16(w), k.aligned16(y_row)))
+        let fits = k.le(n, k.int(cache_cols))
+        let ss = k.reg(k.zero(.F32))
+        let inv_n = k.rcp(k.to_float(n))
+        k.when_else(fits, { mut k =>
+            k.when_else(aligned_all, { mut k =>
+                k.loop(tid, n4, 256) { mut k, q =>
+                    let col = k.muli(q, 4)
+                    let xs = k.load4_f32(k.offset(x_row, col, .F32))
+                    k.store4_f32(k.offset(buf, col, .F32), xs)
+                    let acc = k.get(ss)
+                    for i in 0..4u64 { acc = k.fma(xs[i], xs[i], acc) }
+                    k.set(ss, acc)
+                }
+                let tail_col = k.add(k.muli(n4, 4), tid)
+                k.when(k.lt(tail_col, n)) { mut k =>
+                    let v = k.load(k.offset(x_row, tail_col, .F32), .F32)
+                    k.store(k.offset(buf, tail_col, .F32), v)
+                    k.set(ss, k.fma(v, v, k.get(ss)))
+                }
+            }, { mut k =>
+                k.loop(tid, n, 256) { mut k, col =>
+                    let v = k.load(k.offset(x_row, col, .F32), .F32)
+                    k.store(k.offset(buf, col, .F32), v)
+                    k.set(ss, k.fma(v, v, k.get(ss)))
+                }
+            })
+            let total = k.block_reduce_with(.Add, k.get(ss), scratch)
+            let inv_rms = k.rsqrt(k.fadd(k.fmul(total, inv_n), eps))
+            k.when_else(aligned_all, { mut k =>
+                k.loop(tid, n4, 256) { mut k, q =>
+                    let col = k.muli(q, 4)
+                    let xs = k.load4_f32(k.offset(buf, col, .F32))
+                    let ws = k.load4_f32(k.offset(w, col, .F32))
+                    let out: Vec<corpuscle.gpu.Val> = []
+                    for i in 0..4u64 { out.push(k.fmul(k.fmul(xs[i], inv_rms), ws[i])) }
+                    k.store4_f32(k.offset(y_row, col, .F32), out)
+                }
+                let tail_col = k.add(k.muli(n4, 4), tid)
+                k.when(k.lt(tail_col, n)) { mut k =>
+                    let v = k.load(k.offset(buf, tail_col, .F32), .F32)
+                    let g = k.load(k.offset(w, tail_col, .F32), .F32)
+                    k.store(k.offset(y_row, tail_col, .F32), k.fmul(k.fmul(v, inv_rms), g))
+                }
+            }, { mut k =>
+                k.loop(tid, n, 256) { mut k, col =>
+                    let v = k.load(k.offset(buf, col, .F32), .F32)
+                    let g = k.load(k.offset(w, col, .F32), .F32)
+                    k.store(k.offset(y_row, col, .F32), k.fmul(k.fmul(v, inv_rms), g))
+                }
+            })
+        }, { mut k =>
+            k.when_else(aligned_all, { mut k =>
+                k.loop(tid, n4, 256) { mut k, q =>
+                    let col = k.muli(q, 4)
+                    let xs = k.load4_f32(k.offset(x_row, col, .F32))
+                    let acc = k.get(ss)
+                    for i in 0..4u64 { acc = k.fma(xs[i], xs[i], acc) }
+                    k.set(ss, acc)
+                }
+                let tail_col = k.add(k.muli(n4, 4), tid)
+                k.when(k.lt(tail_col, n)) { mut k =>
+                    let v = k.load(k.offset(x_row, tail_col, .F32), .F32)
+                    k.set(ss, k.fma(v, v, k.get(ss)))
+                }
+            }, { mut k =>
+                k.loop(tid, n, 256) { mut k, col =>
+                    let v = k.load(k.offset(x_row, col, .F32), .F32)
+                    k.set(ss, k.fma(v, v, k.get(ss)))
+                }
+            })
+            let total = k.block_reduce_with(.Add, k.get(ss), scratch)
+            let inv_rms = k.rsqrt(k.fadd(k.fmul(total, inv_n), eps))
+            k.when_else(aligned_all, { mut k =>
+                k.loop(tid, n4, 256) { mut k, q =>
+                    let col = k.muli(q, 4)
+                    let xs = k.load4_f32(k.offset(x_row, col, .F32))
+                    let ws = k.load4_f32(k.offset(w, col, .F32))
+                    let out: Vec<corpuscle.gpu.Val> = []
+                    for i in 0..4u64 { out.push(k.fmul(k.fmul(xs[i], inv_rms), ws[i])) }
+                    k.store4_f32(k.offset(y_row, col, .F32), out)
+                }
+                let tail_col = k.add(k.muli(n4, 4), tid)
+                k.when(k.lt(tail_col, n)) { mut k =>
+                    let v = k.load(k.offset(x_row, tail_col, .F32), .F32)
+                    let g = k.load(k.offset(w, tail_col, .F32), .F32)
+                    k.store(k.offset(y_row, tail_col, .F32), k.fmul(k.fmul(v, inv_rms), g))
+                }
+            }, { mut k =>
+                k.loop(tid, n, 256) { mut k, col =>
+                    let v = k.load(k.offset(x_row, col, .F32), .F32)
+                    let g = k.load(k.offset(w, col, .F32), .F32)
+                    k.store(k.offset(y_row, col, .F32), k.fmul(k.fmul(v, inv_rms), g))
+                }
+            })
+        })
+    }
+    k.finish()
+}
+
+// LayerNorm over each row of an m x n FP32 matrix: y = ((x - mean) * rsqrt(var + eps)) * gamma + beta.
+// One 256-thread block owns one row. Rows up to 4096 elements cache x in shared memory to read x once,
+// using 128-bit vector loads/stores when 16-byte aligned.
+pub fn layernorm() -> str {
+    let k = corpuscle.gpu.kernel("layernorm", 256, 1, 1)
+    let x = k.param(.Global)
+    let gamma = k.param(.Global)
+    let beta = k.param(.Global)
+    let y = k.param(.Global)
+    let m = k.param(.I32)
+    let n = k.param(.I32)
+    let ldx = k.param(.I32)
+    let ldy = k.param(.I32)
+    let eps = k.param(.F32)
+    let cache_cols = 4096u64
+    let buf = k.shared(cache_cols * 4)
+    let scratch = k.shared(8 * 4)
+    let row = k.block_y()
+    let ours = k.lt(row, m)
+    k.when(ours) { mut k =>
+        let tid = k.tid()
+        let r64 = k.long(row)
+        let x_row = k.offset(x, k.mul(r64, k.long(ldx)), .F32)
+        let y_row = k.offset(y, k.mul(r64, k.long(ldy)), .F32)
+        let n4 = k.divi(n, 4)
+        let aligned_xy = k.and(k.aligned16(x_row), k.aligned16(y_row))
+        let aligned_gb = k.and(k.aligned16(gamma), k.aligned16(beta))
+        let aligned_all = k.and(aligned_xy, aligned_gb)
+        let inv_n = k.rcp(k.to_float(n))
+        let fits = k.le(n, k.int(cache_cols))
+        k.when_else(fits, { mut k =>
+            let sum = k.reg(k.zero(.F32))
+            k.when_else(aligned_all, { mut k =>
+                k.loop(tid, n4, 256) { mut k, q =>
+                    let col = k.muli(q, 4)
+                    let xs = k.load4_f32(k.offset(x_row, col, .F32))
+                    k.store4_f32(k.offset(buf, col, .F32), xs)
+                    let acc = k.get(sum)
+                    for i in 0..4u64 { acc = k.fadd(acc, xs[i]) }
+                    k.set(sum, acc)
+                }
+                let tail_col = k.add(k.muli(n4, 4), tid)
+                k.when(k.lt(tail_col, n)) { mut k =>
+                    let v = k.load(k.offset(x_row, tail_col, .F32), .F32)
+                    k.store(k.offset(buf, tail_col, .F32), v)
+                    k.set(sum, k.fadd(k.get(sum), v))
+                }
+            }, { mut k =>
+                k.loop(tid, n, 256) { mut k, col =>
+                    let v = k.load(k.offset(x_row, col, .F32), .F32)
+                    k.store(k.offset(buf, col, .F32), v)
+                    k.set(sum, k.fadd(k.get(sum), v))
+                }
+            })
+            let mean = k.fmul(k.block_reduce_with(.Add, k.get(sum), scratch), inv_n)
+            let sq = k.reg(k.zero(.F32))
+            k.when_else(aligned_all, { mut k =>
+                k.loop(tid, n4, 256) { mut k, q =>
+                    let col = k.muli(q, 4)
+                    let xs = k.load4_f32(k.offset(buf, col, .F32))
+                    let acc = k.get(sq)
+                    for i in 0..4u64 {
+                        let d = k.fsub(xs[i], mean)
+                        acc = k.fma(d, d, acc)
+                    }
+                    k.set(sq, acc)
+                }
+                let tail_col = k.add(k.muli(n4, 4), tid)
+                k.when(k.lt(tail_col, n)) { mut k =>
+                    let d = k.fsub(k.load(k.offset(buf, tail_col, .F32), .F32), mean)
+                    k.set(sq, k.fma(d, d, k.get(sq)))
+                }
+            }, { mut k =>
+                k.loop(tid, n, 256) { mut k, col =>
+                    let v = k.load(k.offset(buf, col, .F32), .F32)
+                    let d = k.fsub(v, mean)
+                    k.set(sq, k.fma(d, d, k.get(sq)))
+                }
+            })
+            let var = k.fmul(k.block_reduce_with(.Add, k.get(sq), scratch), inv_n)
+            let inv_std = k.rsqrt(k.fadd(var, eps))
+            k.when_else(aligned_all, { mut k =>
+                k.loop(tid, n4, 256) { mut k, q =>
+                    let col = k.muli(q, 4)
+                    let xs = k.load4_f32(k.offset(buf, col, .F32))
+                    let gs = k.load4_f32(k.offset(gamma, col, .F32))
+                    let bs = k.load4_f32(k.offset(beta, col, .F32))
+                    let out: Vec<corpuscle.gpu.Val> = []
+                    for i in 0..4u64 {
+                        let norm = k.fmul(k.fsub(xs[i], mean), inv_std)
+                        out.push(k.fma(norm, gs[i], bs[i]))
+                    }
+                    k.store4_f32(k.offset(y_row, col, .F32), out)
+                }
+                let tail_col = k.add(k.muli(n4, 4), tid)
+                k.when(k.lt(tail_col, n)) { mut k =>
+                    let v = k.load(k.offset(buf, tail_col, .F32), .F32)
+                    let g = k.load(k.offset(gamma, tail_col, .F32), .F32)
+                    let b = k.load(k.offset(beta, tail_col, .F32), .F32)
+                    let norm = k.fmul(k.fsub(v, mean), inv_std)
+                    k.store(k.offset(y_row, tail_col, .F32), k.fma(norm, g, b))
+                }
+            }, { mut k =>
+                k.loop(tid, n, 256) { mut k, col =>
+                    let v = k.load(k.offset(buf, col, .F32), .F32)
+                    let g = k.load(k.offset(gamma, col, .F32), .F32)
+                    let b = k.load(k.offset(beta, col, .F32), .F32)
+                    let norm = k.fmul(k.fsub(v, mean), inv_std)
+                    k.store(k.offset(y_row, col, .F32), k.fma(norm, g, b))
+                }
+            })
+        }, { mut k =>
+            let sum = k.reg(k.zero(.F32))
+            k.loop(tid, n, 256) { mut k, col =>
+                let v = k.load(k.offset(x_row, col, .F32), .F32)
+                k.set(sum, k.fadd(k.get(sum), v))
+            }
+            let mean = k.fmul(k.block_reduce_with(.Add, k.get(sum), scratch), inv_n)
+            let sq = k.reg(k.zero(.F32))
+            k.loop(tid, n, 256) { mut k, col =>
+                let v = k.load(k.offset(x_row, col, .F32), .F32)
+                let d = k.fsub(v, mean)
+                k.set(sq, k.fma(d, d, k.get(sq)))
+            }
+            let var = k.fmul(k.block_reduce_with(.Add, k.get(sq), scratch), inv_n)
+            let inv_std = k.rsqrt(k.fadd(var, eps))
+            k.loop(tid, n, 256) { mut k, col =>
+                let v = k.load(k.offset(x_row, col, .F32), .F32)
+                let g = k.load(k.offset(gamma, col, .F32), .F32)
+                let b = k.load(k.offset(beta, col, .F32), .F32)
+                let norm = k.fmul(k.fsub(v, mean), inv_std)
+                k.store(k.offset(y_row, col, .F32), k.fma(norm, g, b))
+            }
+        })
+    }
+    k.finish()
+}
+
+// Fused SwiGLU activation: out[i] = silu(gate[i]) * up[i] for n FP32 elements.
+// Each thread processes 4 contiguous elements using 128-bit vector loads/stores when aligned.
+pub fn swiglu() -> str {
+    let k = corpuscle.gpu.kernel("swiglu", 256, 1, 1024)
+    let gate = k.param(.Global)
+    let up = k.param(.Global)
+    let out = k.param(.Global)
+    let n = k.param(.I32)
+    let tid = k.tid()
+    let bx = k.block_x()
+    let base = k.add(k.muli(bx, 1024), k.muli(tid, 4))
+    let last = k.addi(base, 3)
+    let fits = k.lt(last, n)
+    let base64 = k.long(base)
+    let pg = k.offset(gate, base64, .F32)
+    let pu = k.offset(up, base64, .F32)
+    let po = k.offset(out, base64, .F32)
+    let aligned = k.and(k.aligned16(pg), k.and(k.aligned16(pu), k.aligned16(po)))
+    let fast = k.and(fits, aligned)
+    k.when_else(fast, { mut k =>
+        let gs = k.load4_f32(pg)
+        let us = k.load4_f32(pu)
+        let ys: Vec<corpuscle.gpu.Val> = []
+        for i in 0..4u64 { ys.push(k.fmul(k.silu(gs[i]), us[i])) }
+        k.store4_f32(po, ys)
+    }, { mut k =>
+        for i in 0..4u64 {
+            let idx = k.addi(base, i)
+            k.when(k.lt(idx, n)) { mut k =>
+                let idx64 = k.long(idx)
+                let g = k.load(k.offset(gate, idx64, .F32), .F32)
+                let u = k.load(k.offset(up, idx64, .F32), .F32)
+                k.store(k.offset(out, idx64, .F32), k.fmul(k.silu(g), u))
+            }
+        }
+    })
+    k.finish()
+}
+
+// Rotary Positional Embedding (half-split / NeoX style) over rows x dim FP32 inputs (dim even).
+// One warp owns one row (8 rows per 256-thread block) for full occupancy on head dims 64/128/256.
+// cos and sin have shape (seq_len, dim/2); row r rotates with position r % seq_len. Safe in-place (y == x).
+pub fn rope() -> str {
+    let k = corpuscle.gpu.kernel("rope", 256, 8, 1)
+    let x = k.param(.Global)
+    let cos = k.param(.Global)
+    let sin = k.param(.Global)
+    let y = k.param(.Global)
+    let rows = k.param(.I32)
+    let dim = k.param(.I32)
+    let ldx = k.param(.I32)
+    let ldy = k.param(.I32)
+    let seq_len = k.param(.I32)
+    let tid = k.tid()
+    let lane = k.remi(tid, 32)
+    let warp = k.divi(tid, 32)
+    let row = k.add(k.muli(k.block_y(), 8), warp)
+    let ours = k.lt(row, rows)
+    k.when(ours) { mut k =>
+        let half = k.divi(dim, 2)
+        let r64 = k.long(row)
+        let x_row = k.offset(x, k.mul(r64, k.long(ldx)), .F32)
+        let y_row = k.offset(y, k.mul(r64, k.long(ldy)), .F32)
+        let pos = k.rem(row, seq_len)
+        let trig_row = k.mul(k.long(pos), k.long(half))
+        let cos_row = k.offset(cos, trig_row, .F32)
+        let sin_row = k.offset(sin, trig_row, .F32)
+        k.loop(lane, half, 32) { mut k, col =>
+            let hi_col = k.add(col, half)
+            let x0 = k.load(k.offset(x_row, col, .F32), .F32)
+            let x1 = k.load(k.offset(x_row, hi_col, .F32), .F32)
+            let c = k.load(k.offset(cos_row, col, .F32), .F32)
+            let s = k.load(k.offset(sin_row, col, .F32), .F32)
+            let y0 = k.fsub(k.fmul(x0, c), k.fmul(x1, s))
+            let y1 = k.fma(x0, s, k.fmul(x1, c))
+            k.store(k.offset(y_row, col, .F32), y0)
+            k.store(k.offset(y_row, hi_col, .F32), y1)
+        }
+    }
+    k.finish()
+}
+
+// FP32 matrix-vector multiply y = A * x, where A is m x depth (row stride lda) and x has length depth.
+// One warp computes one output row using 128-bit vectorized loads when aligned, then warp-reduces.
+pub fn gemv_f32() -> str {
+    let k = corpuscle.gpu.kernel("gemv_f32", 256, 8, 1)
+    let a = k.param(.Global)
+    let x = k.param(.Global)
+    let y = k.param(.Global)
+    let m = k.param(.I32)
+    let depth = k.param(.I32)
+    let lda = k.param(.I32)
+    let tid = k.tid()
+    let lane = k.remi(tid, 32)
+    let warp = k.divi(tid, 32)
+    let row = k.add(k.muli(k.block_y(), 8), warp)
+    let ours = k.lt(row, m)
+    k.when(ours) { mut k =>
+        let a_row = k.offset(a, k.mul(k.long(row), k.long(lda)), .F32)
+        let aligned = k.and(k.aligned16(a_row), k.aligned16(x))
+        let acc = k.reg(k.zero(.F32))
+        k.when_else(aligned, { mut k =>
+            let k4 = k.divi(depth, 4)
+            k.loop(lane, k4, 32) { mut k, q =>
+                let col = k.muli(q, 4)
+                let av = k.load4_f32(k.offset(a_row, col, .F32))
+                let xv = k.load4_f32(k.offset(x, col, .F32))
+                let sum = k.get(acc)
+                for i in 0..4u64 { sum = k.fma(av[i], xv[i], sum) }
+                k.set(acc, sum)
+            }
+            let tail_col = k.add(k.muli(k4, 4), lane)
+            k.when(k.lt(tail_col, depth)) { mut k =>
+                let av = k.load(k.offset(a_row, tail_col, .F32), .F32)
+                let xv = k.load(k.offset(x, tail_col, .F32), .F32)
+                k.set(acc, k.fma(av, xv, k.get(acc)))
+            }
+        }, { mut k =>
+            k.loop(lane, depth, 32) { mut k, col =>
+                let av = k.load(k.offset(a_row, col, .F32), .F32)
+                let xv = k.load(k.offset(x, col, .F32), .F32)
+                k.set(acc, k.fma(av, xv, k.get(acc)))
+            }
+        })
+        let total = k.warp_reduce(.Add, k.get(acc), 32)
+        let is_lane0 = k.eq(lane, k.int(0))
+        k.when(is_lane0) { mut k =>
+            k.store(k.offset(y, k.long(row), .F32), total)
+        }
+    }
+    k.finish()
+}

@@ -115,7 +115,7 @@ class Kernel:
         cuda("cuFuncSetAttribute", self.fn, 8, self.smem)
 
     def launch(self, grid, *args):
-        values = [a if isinstance(a, c.c_void_p) else c.c_int(a) for a in args]
+        values = [a if isinstance(a, c._SimpleCData) else (c.c_float(a) if isinstance(a, float) else c.c_int(a)) for a in args]
         params = (c.c_void_p * len(values))(*(c.addressof(v) for v in values))
         self.cuda("cuLaunchKernel", self.fn, *(*grid, 1)[:3], self.block, 1, 1, self.smem, None, params, None)
 
@@ -521,7 +521,8 @@ def test_i8(cuda, kernel, bench):
 def test_softmax(cuda, kernel):
     rng = np.random.default_rng(3)
     worst = 0
-    for m, n in [(1, 1), (3, 31), (8, 32), (9, 33), (70, 1000)]:
+    shapes = [(1, 1), (3, 31), (8, 32), (9, 33), (70, 1000), (16, 1024), (16, 2048), (9, 4097)]
+    for m, n in shapes:
         x = (rng.standard_normal((m, n)) * 10).astype(np.float32)
         x[rng.random((m, n)) < 0.2] = -np.inf  # Masked scores must come out as exactly zero.
         x[:, 0] = 1
@@ -543,7 +544,156 @@ def test_softmax(cuda, kernel):
         worst = max(worst, float((np.abs(have - want)[some] / want[some]).max()))
     if not worst < 1e-5:
         raise AssertionError(f"softmax relative error {worst}")
-    return dict(cases=5, relative_error=worst)
+    # Benchmark both the shared-memory fast path (n=1024) and the online 2-pass path (n=4096).
+    a, b = [cuda.upload(np.zeros((4096, 1024), np.float32)) for _ in range(2)]
+    us = kernel.time_us((1, up(4096, 8)), a, b, 4096, 1024, 1024, 1024)
+    cuda.free(a, b)
+    return dict(cases=len(shapes), relative_error=worst, size="4096x1024", us=us, GB_s=2 * 4096 * 1024 * 4 / us / 1000)
+
+
+def test_rmsnorm(cuda, kernel):
+    rng, eps, worst = np.random.default_rng(23), 1e-5, 0.0
+    shapes = [(1, 1), (3, 31), (8, 32), (9, 33), (64, 512), (32, 4096), (17, 4099)]
+    for m, n in shapes:
+        x = rng.standard_normal((m, n)).astype(np.float32)
+        w = rng.standard_normal((n,)).astype(np.float32)
+        for pad in (0, 3):
+            ldx = n + pad
+            ldy = n + (5 if pad else 0)
+            padded = np.full((m, ldx), np.nan, np.float32)
+            padded[:, :n] = x
+            out = guarded(m, ldy, np.float32)
+            px, pw, py = cuda.upload(padded), cuda.upload(w), cuda.upload(out)
+            kernel.launch((1, m), px, pw, py, m, n, ldx, ldy, eps)
+            got = cuda.download(py, out)
+            cuda.free(px, pw, py)
+            check_guards(got, m, n, f"rmsnorm {m}x{n} pad={pad}")
+            x64, w64 = x.astype(np.float64), w.astype(np.float64)
+            want = x64 / np.sqrt((x64 * x64).mean(1, keepdims=True) + eps) * w64
+            err = float(np.abs(got[:m, :n] - want).max() / max(1.0, float(np.abs(want).max())))
+            worst = max(worst, err)
+            if not err < 1e-5:
+                raise AssertionError(f"rmsnorm {m}x{n}: error {err}")
+    a, w, b = cuda.upload(np.ones((4096, 4096), np.float32)), cuda.upload(np.ones(4096, np.float32)), cuda.upload(np.zeros((4096, 4096), np.float32))
+    us = kernel.time_us((1, 4096), a, w, b, 4096, 4096, 4096, 4096, eps)
+    cuda.free(a, w, b)
+    return dict(cases=2 * len(shapes), max_error=worst, size="4096x4096", us=us, GB_s=(2 * 4096 * 4096 + 4096) * 4 / us / 1000)
+
+
+def test_layernorm(cuda, kernel):
+    rng, eps, worst = np.random.default_rng(29), 1e-5, 0.0
+    shapes = [(1, 1), (3, 31), (8, 32), (9, 33), (64, 512), (16, 4096), (8, 5000)]
+    for m, n in shapes:
+        x = (rng.standard_normal((m, n)) + 100.0).astype(np.float32)
+        g = rng.standard_normal((n,)).astype(np.float32)
+        b = rng.standard_normal((n,)).astype(np.float32)
+        ldx, ldy = n + 3, n + 5
+        padded = np.full((m, ldx), np.nan, np.float32)
+        padded[:, :n] = x
+        out = guarded(m, ldy, np.float32)
+        px, pg, pb, py = cuda.upload(padded), cuda.upload(g), cuda.upload(b), cuda.upload(out)
+        kernel.launch((1, m), px, pg, pb, py, m, n, ldx, ldy, eps)
+        got = cuda.download(py, out)
+        cuda.free(px, pg, pb, py)
+        check_guards(got, m, n, f"layernorm {m}x{n}")
+        x64 = x.astype(np.float64)
+        mean = x64.mean(1, keepdims=True)
+        var = ((x64 - mean) ** 2).mean(1, keepdims=True)
+        want = (x64 - mean) / np.sqrt(var + eps) * g.astype(np.float64) + b.astype(np.float64)
+        err = float(np.abs(got[:m, :n] - want).max() / max(1.0, float(np.abs(want).max())))
+        worst = max(worst, err)
+        if not err < 2e-5:
+            raise AssertionError(f"layernorm {m}x{n}: error {err}")
+    x, g, b, y = cuda.upload(np.ones((4096, 4096), np.float32)), cuda.upload(np.ones(4096, np.float32)), cuda.upload(np.zeros(4096, np.float32)), cuda.upload(np.zeros((4096, 4096), np.float32))
+    us = kernel.time_us((1, 4096), x, g, b, y, 4096, 4096, 4096, 4096, eps)
+    cuda.free(x, g, b, y)
+    return dict(cases=len(shapes), max_error=worst, size="4096x4096", us=us, GB_s=(2 * 4096 * 4096 + 2 * 4096) * 4 / us / 1000)
+
+
+def test_swiglu(cuda, kernel):
+    rng, worst = np.random.default_rng(31), 0.0
+    sizes = [1, 3, 4, 31, 1023, 1024, 1025, 100003]
+    for n in sizes:
+        gate = (rng.standard_normal(n) * 4).astype(np.float32)
+        up_v = rng.standard_normal(n).astype(np.float32)
+        out = guarded(1, n + 7, np.float32)
+        pg, pu, po = cuda.upload(gate), cuda.upload(up_v), cuda.upload(out)
+        kernel.launch((up(n, 1024), 1), pg, pu, po, n)
+        got = cuda.download(po, out)
+        cuda.free(pg, pu, po)
+        check_guards(got, 1, n, f"swiglu {n}")
+        g64 = gate.astype(np.float64)
+        want = (g64 / (1.0 + np.exp(-g64))) * up_v.astype(np.float64)
+        err = float(np.abs(got[0, :n] - want).max() / max(1.0, float(np.abs(want).max())))
+        worst = max(worst, err)
+        if not err < 1e-5:
+            raise AssertionError(f"swiglu {n}: error {err}")
+    n = 16 * 1024 * 1024
+    pg, pu, po = [cuda.upload(np.ones(n, np.float32)) for _ in range(3)]
+    us = kernel.time_us((up(n, 1024), 1), pg, pu, po, n)
+    cuda.free(pg, pu, po)
+    return dict(cases=len(sizes), max_error=worst, size=f"{n}", us=us, GB_s=3 * n * 4 / us / 1000)
+
+
+def test_rope(cuda, kernel):
+    rng, worst = np.random.default_rng(37), 0.0
+    cases = [(1, 2, 1), (3, 64, 3), (32, 128, 16), (128, 128, 64), (257, 66, 257), (24, 514, 12)]
+    for rows, dim, seq_len in cases:
+        half = dim // 2
+        x = rng.standard_normal((rows, dim)).astype(np.float32)
+        angles = rng.uniform(-3.0, 3.0, (seq_len, half)).astype(np.float32)
+        cos_t, sin_t = np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
+        ldx, ldy = dim + 3, dim + 5
+        padded = np.full((rows, ldx), np.nan, np.float32)
+        padded[:, :dim] = x
+        out = guarded(rows, ldy, np.float32)
+        px, pc, ps, py = cuda.upload(padded), cuda.upload(cos_t), cuda.upload(sin_t), cuda.upload(out)
+        kernel.launch((1, up(rows, 8)), px, pc, ps, py, rows, dim, ldx, ldy, seq_len)
+        got = cuda.download(py, out)
+        cuda.free(px, pc, ps, py)
+        check_guards(got, rows, dim, f"rope {rows}x{dim}")
+        idx = np.arange(rows) % seq_len
+        c64, s64 = cos_t[idx].astype(np.float64), sin_t[idx].astype(np.float64)
+        x0, x1 = x[:, :half].astype(np.float64), x[:, half:].astype(np.float64)
+        want = np.concatenate([x0 * c64 - x1 * s64, x0 * s64 + x1 * c64], axis=1)
+        err = float(np.abs(got[:rows, :dim] - want).max() / max(1.0, float(np.abs(want).max())))
+        worst = max(worst, err)
+        if not err < 1e-5:
+            raise AssertionError(f"rope {rows}x{dim}: error {err}")
+    rows, dim = 32768, 128
+    px, pc, ps, py = cuda.upload(np.ones((rows, dim), np.float32)), cuda.upload(np.ones((2048, dim // 2), np.float32)), cuda.upload(np.zeros((2048, dim // 2), np.float32)), cuda.upload(np.zeros((rows, dim), np.float32))
+    us = kernel.time_us((1, up(rows, 8)), px, pc, ps, py, rows, dim, dim, dim, 2048)
+    cuda.free(px, pc, ps, py)
+    return dict(cases=len(cases), max_error=worst, size=f"{rows}x{dim}", us=us, GB_s=2 * rows * dim * 4 / us / 1000)
+
+
+def test_gemv_f32(cuda, kernel):
+    rng, worst = np.random.default_rng(41), 0.0
+    shapes = [(1, 1), (1, 7), (7, 1), (8, 32), (9, 33), (64, 512), (129, 1025), (300, 4096)]
+    for m, k in shapes:
+        a = rng.standard_normal((m, k)).astype(np.float32)
+        x = rng.standard_normal((k,)).astype(np.float32)
+        for pad in (0, 3):
+            lda = up(k, 4) * 4 if pad == 0 else k + pad
+            padded = np.full((m, lda), np.nan, np.float32)
+            padded[:, :k] = a
+            out = guarded(1, m + 5, np.float32)
+            pa, px, py = cuda.upload(padded), cuda.upload(x), cuda.upload(out)
+            kernel.launch((1, up(m, 8)), pa, px, py, m, k, lda)
+            got = cuda.download(py, out)
+            cuda.free(pa, px, py)
+            check_guards(got, 1, m, f"gemv {m}x{k} pad={pad}")
+            ref = a.astype(np.float64) @ x.astype(np.float64)
+            scale = np.abs(a.astype(np.float64)) @ np.abs(x.astype(np.float64))
+            err = float((np.abs(got[0, :m] - ref) / np.maximum(scale, 1e-12)).max())
+            worst = max(worst, err)
+            if not err < (k + 1) * 2**-23:
+                raise AssertionError(f"gemv {m}x{k}: scaled error {err}")
+    m = k = 4096
+    pa, px, py = cuda.upload(np.ones((m, k), np.float32)), cuda.upload(np.ones(k, np.float32)), cuda.upload(np.zeros(m, np.float32))
+    us = kernel.time_us((1, up(m, 8)), pa, px, py, m, k, k)
+    cuda.free(pa, px, py)
+    return dict(cases=2 * len(shapes), scaled_error=worst, size="4096x4096", us=us, GB_s=(m * k + k + m) * 4 / us / 1000)
 
 
 def test_transpose16(cuda, kernel):
@@ -681,6 +831,11 @@ TESTS = {
     "transpose_views": (75, test_transpose),
     "transpose16": (90, test_transpose16),
     "softmax": (75, test_softmax),
+    "rmsnorm": (75, test_rmsnorm),
+    "layernorm": (75, test_layernorm),
+    "swiglu": (75, test_swiglu),
+    "rope": (75, test_rope),
+    "gemv_f32": (75, test_gemv_f32),
     "chain_wgmma_f16": (90, lambda c_, k: test_chain(c_, k, "f16")),
     "chain_wgmma_bf16": (90, lambda c_, k: test_chain(c_, k, "bf16")),
     "chain_tcgen05_f16": (100, lambda c_, k: test_chain(c_, k, "f16")),

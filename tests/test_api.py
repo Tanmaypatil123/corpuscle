@@ -21,7 +21,8 @@ from corpuscle import api, gpu_test
 
 # Block, tile and cluster sizes unlike the real ones, so a grid that ignores the header is wrong.
 HEADERS = {"gemm_fma": (48, 80, 1), "gemm_mma": (192, 64, 1), "gemm_wgmma": (96, 160, 1), "gemm_tcgen05_pair": (320, 224, 2),
-           "transpose": (40, 24, 1), "transpose16": (56, 72, 1), "softmax": (12, 1, 1)}
+           "transpose": (40, 24, 1), "transpose16": (56, 72, 1), "softmax": (12, 1, 1),
+           "rmsnorm": (1, 1, 1), "layernorm": (1, 1, 1), "swiglu": (1, 1024, 1), "rope": (8, 1, 1), "gemv_f32": (8, 1, 1)}
 
 
 def write_kernels(folder):
@@ -113,8 +114,11 @@ class FakeDriver:
 
     def on_LaunchKernel(self, fn, x, y, z, *rest):
         name, params = self.functions[fn.value], rest[5]
-        pointers = 3 if "gemm" in name else 2
-        args = [(c.c_uint64 if i < pointers else c.c_int).from_address(p).value for i, p in enumerate(params)]
+        pointers = {"layernorm": 4, "rope": 4, "rmsnorm": 3, "swiglu": 3, "gemv_f32": 3}.get(
+            name, 3 if "gemm" in name else 2)
+        float_at = {"rmsnorm": 7, "layernorm": 8}.get(name)
+        args = [(c.c_uint64 if i < pointers else (c.c_float if i == float_at else c.c_int)).from_address(p).value
+                for i, p in enumerate(params)]
         self.launches.append((name, (x, y, z), args))
 
 
@@ -137,7 +141,9 @@ class ApiCase(unittest.TestCase):
 class Choice(ApiCase):
     def test_every_name_is_built(self):
         built = {name for names in build_kernels.MATRIX.values() for name in names}
-        wanted = [n for row in api.MATMUL.values() for n in row[3]] + [*api.TRANSPOSE.values(), *api.SOFTMAX.values()]
+        wanted = [n for row in api.MATMUL.values() for n in row[3]] + [
+            *api.TRANSPOSE.values(), *api.SOFTMAX.values(), *api.RMSNORM.values(),
+            *api.LAYERNORM.values(), *api.SWIGLU.values(), *api.ROPE.values(), *api.GEMV.values()]
         self.assertLessEqual(set(wanted), built)
 
     def test_generations(self):
@@ -234,6 +240,34 @@ class Grids(ApiCase):
             self.assertEqual(gpu.transpose(np.zeros((45, 100), dtype)).shape, (100, 45))
             [(got, launched, args)] = lib.launches
             self.assertEqual((got, launched, args[2:]), (name, grid, [45, 100]))
+
+    def test_nn_kernels(self):
+        gpu, lib = self.device(86)
+        x = np.zeros((17, 64), np.float32)
+        w = np.ones((64,), np.float32)
+        gpu.rmsnorm(x, w, eps=1e-6)
+        [(got, grid, args)] = lib.launches
+        self.assertEqual((got, grid, args[3:7]), ("rmsnorm", (1, 17, 1), [17, 64, 64, 64]))
+        self.assertAlmostEqual(args[7], 1e-6, places=9)
+        lib.launches.clear()
+        gpu.layernorm(x, w, w, eps=1e-5)
+        [(got, grid, args)] = lib.launches
+        self.assertEqual((got, grid, args[4:8]), ("layernorm", (1, 17, 1), [17, 64, 64, 64]))
+        self.assertAlmostEqual(args[8], 1e-5, places=8)
+        lib.launches.clear()
+        gpu.swiglu(x, x)
+        [(got, grid, args)] = lib.launches
+        self.assertEqual((got, grid, args[3:]), ("swiglu", (2, 1, 1), [17 * 64]))
+        lib.launches.clear()
+        c_tab = np.ones((17, 32), np.float32)
+        gpu.rope(x, c_tab, c_tab)
+        [(got, grid, args)] = lib.launches
+        self.assertEqual((got, grid, args[4:]), ("rope", (1, 3, 1), [17, 64, 64, 64, 17]))
+        lib.launches.clear()
+        out = gpu.gemv(x, w)
+        self.assertEqual(out.shape, (17,))
+        [(got, grid, args)] = lib.launches
+        self.assertEqual((got, grid, args[3:]), ("gemv_f32", (1, 3, 1), [17, 64, 64]))
 
     def test_empty(self):
         gpu, lib = self.device(100)

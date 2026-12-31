@@ -1,33 +1,122 @@
 namespace corpuscle.gpu
 
 // Math, warp communication and synchronization that kernels share across GPU generations.
-pub fn Kernel.real(mut k: Kernel, text: str) -> Val { k.op(.F32, "arith.constant $text : f32") }
+pub fn Kernel.real(mut k: Kernel, text: str) -> Val { k.const_op(.F32, "arith.constant $text : f32") }
+pub fn Kernel.neg_inf(mut k: Kernel) -> Val { k.real("0xFF800000") }
+pub fn Kernel.pos_inf(mut k: Kernel) -> Val { k.real("0x7F800000") }
 pub fn Kernel.fsub(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("subf", a, b) }
 pub fn Kernel.fmul(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("mulf", a, b) }
 pub fn Kernel.fdiv(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("divf", a, b) }
+pub fn Kernel.fneg(mut k: Kernel, x: Val) -> Val { k.op(x.ty, "arith.negf %v${x.id} : ${x.ty.mlir()}") }
+pub fn Kernel.fabs(mut k: Kernel, x: Val) -> Val {
+    let t = x.ty.mlir()
+    k.op(x.ty, "llvm.intr.fabs(%v${x.id}) : ($t) -> $t")
+}
 // If one side is NaN, these return the other.
 pub fn Kernel.fmax(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("maxnumf", a, b) }
 pub fn Kernel.fmin(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("minnumf", a, b) }
+pub fn Kernel.imax(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("maxsi", a, b) }
+pub fn Kernel.imin(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("minsi", a, b) }
 pub fn Kernel.or(mut k: Kernel, a: Val, b: Val) -> Val { k.bin("ori", a, b) }
 pub fn Kernel.not(mut k: Kernel, a: Val) -> Val {
-    let yes = k.op(.I1, "arith.constant true")
+    let yes = k.bool(true)
     k.xor(a, yes)
+}
+pub fn Kernel.ne(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi ne, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
 }
 pub fn Kernel.le(mut k: Kernel, a: Val, b: Val) -> Val {
     k.op(.I1, "arith.cmpi sle, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
 }
-// Ordered compare, false when either side is NaN.
+pub fn Kernel.gt(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi sgt, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.ge(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi sge, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.ult(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi ult, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.ule(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi ule, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.ugt(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi ugt, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.uge(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpi uge, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+// Ordered comparisons, false when either side is NaN.
 pub fn Kernel.flt(mut k: Kernel, a: Val, b: Val) -> Val {
     k.op(.I1, "arith.cmpf olt, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
 }
+pub fn Kernel.fle(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpf ole, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.fgt(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpf ogt, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.fge(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpf oge, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.feq(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpf oeq, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
+pub fn Kernel.fne(mut k: Kernel, a: Val, b: Val) -> Val {
+    k.op(.I1, "arith.cmpf one, %v${a.id}, %v${b.id} : ${a.ty.mlir()}")
+}
 pub fn Kernel.to_float(mut k: Kernel, a: Val) -> Val { k.op(.F32, "arith.sitofp %v${a.id} : i32 to f32") }
+pub fn Kernel.u32_to_float(mut k: Kernel, a: Val) -> Val { k.op(.F32, "arith.uitofp %v${a.id} : i32 to f32") }
+pub fn Kernel.to_int(mut k: Kernel, a: Val) -> Val { k.op(.I32, "arith.fptosi %v${a.id} : f32 to i32") }
 priv fn Kernel.intrinsic(mut k: Kernel, name: str, x: Val) -> Val {
     k.op(.F32, "llvm.call_intrinsic \"llvm.nvvm.$name\"(%v${x.id}) : (f32) -> f32")
 }
-// Hardware approximations. exp2 is within about 2 ulp and rcp within 1. Both flush subnormals to zero.
+// Hardware approximations. exp2 is within about 2 ulp and rcp within 1. All flush subnormals to zero.
 pub fn Kernel.exp2(mut k: Kernel, x: Val) -> Val { k.intrinsic("ex2.approx.ftz.f", x) }
 pub fn Kernel.log2(mut k: Kernel, x: Val) -> Val { k.intrinsic("lg2.approx.ftz.f", x) }
 pub fn Kernel.rcp(mut k: Kernel, x: Val) -> Val { k.intrinsic("rcp.approx.ftz.f", x) }
+pub fn Kernel.fsqrt(mut k: Kernel, x: Val) -> Val { k.intrinsic("sqrt.approx.ftz.f", x) }
+pub fn Kernel.rsqrt(mut k: Kernel, x: Val) -> Val { k.intrinsic("rsqrt.approx.ftz.f", x) }
+pub fn Kernel.sin_approx(mut k: Kernel, x: Val) -> Val { k.intrinsic("sin.approx.ftz.f", x) }
+pub fn Kernel.cos_approx(mut k: Kernel, x: Val) -> Val { k.intrinsic("cos.approx.ftz.f", x) }
+// Natural exponential via base-2 hardware approximation: exp(x) = 2^(x * log2(e)).
+pub fn Kernel.exp(mut k: Kernel, x: Val) -> Val {
+    let log2e = k.real("1.44269504")
+    let scaled = k.fmul(x, log2e)
+    k.exp2(scaled)
+}
+// Fast hardware tanh approximation (sm_75 and later).
+pub fn Kernel.tanh_approx(mut k: Kernel, x: Val) -> Val {
+    k.op(.F32, "llvm.inline_asm asm_dialect = att \"tanh.approx.f32 $$0, $$1;\", \"=f,f\" %v${x.id} : (f32) -> f32")
+}
+// Common neural-network activations.
+pub fn Kernel.relu(mut k: Kernel, x: Val) -> Val { let z = k.zero(.F32); k.fmax(x, z) }
+pub fn Kernel.sigmoid(mut k: Kernel, x: Val) -> Val {
+    let neg = k.fneg(x)
+    let e = k.exp(neg)
+    let one = k.real("1.0")
+    let denom = k.fadd(one, e)
+    k.rcp(denom)
+}
+pub fn Kernel.silu(mut k: Kernel, x: Val) -> Val {
+    let s = k.sigmoid(x)
+    k.fmul(x, s)
+}
+// Tanh approximation of GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).
+pub fn Kernel.gelu(mut k: Kernel, x: Val) -> Val {
+    let half = k.real("0.5")
+    let one = k.real("1.0")
+    let c = k.real("0.044715")
+    let k0 = k.real("0.79788456")
+    let x2 = k.fmul(x, x)
+    let x3 = k.fmul(x2, x)
+    let inner = k.fma(c, x3, x)
+    let scaled = k.fmul(k0, inner)
+    let t = k.tanh_approx(scaled)
+    let up = k.fadd(one, t)
+    let hx = k.fmul(half, x)
+    k.fmul(hx, up)
+}
 
 // for i in lo..hi, by step.
 pub fn Kernel.loop(mut k: Kernel, lo: Val, hi: Val, step: u64, body: (mut Kernel, Val) -> ()) {
@@ -37,24 +126,55 @@ pub fn Kernel.loop(mut k: Kernel, lo: Val, hi: Val, step: u64, body: (mut Kernel
     body(mut k, i)
     k.line("}")
 }
+pub fn Kernel.loop_by(mut k: Kernel, n: Val, step: u64, body: (mut Kernel, Val) -> ()) {
+    let zero = k.int(0)
+    k.loop(zero, n, step, body)
+}
 
 // Warp communication. Every lane of the warp must reach these calls.
-priv fn Kernel.full_warp(mut k: Kernel) -> Val { k.op(.I32, "arith.constant -1 : i32") }
+priv fn Kernel.full_warp(mut k: Kernel) -> Val { k.i32(-1) }
 @derive(Copy, Eq)
 pub enum Reduce { Add, Max, Min }
 pub fn Kernel.join(mut k: Kernel, how: Reduce, a: Val, b: Val) -> Val {
+    if a.ty == Ty.I32 {
+        return match how { .Add => k.add(a, b), .Max => k.imax(a, b), .Min => k.imin(a, b) }
+    }
     match how { .Add => k.fadd(a, b), .Max => k.fmax(a, b), .Min => k.fmin(a, b) }
 }
-// Reduce an f32 over each group of `lanes` neighbouring lanes. Every lane gets its group's result.
-pub fn Kernel.warp_reduce(mut k: Kernel, how: Reduce, x: Val, lanes: u64) -> Val
-    requires lanes >= 1 && lanes <= 32 && lanes & (lanes - 1) == 0 {
+pub fn Kernel.warp_shfl_xor(mut k: Kernel, x: Val, mask: u64) -> Val {
+    let all = k.full_warp()
+    let far = k.int(mask)
+    let last = k.int(31)
+    let t = x.ty.mlir()
+    k.op(x.ty, "nvvm.shfl.sync bfly %v${all.id}, %v${x.id}, %v${far.id}, %v${last.id} : $t -> $t")
+}
+pub fn Kernel.warp_shfl_down(mut k: Kernel, x: Val, delta: u64) -> Val {
+    let all = k.full_warp()
+    let far = k.int(delta)
+    let last = k.int(31)
+    let t = x.ty.mlir()
+    k.op(x.ty, "nvvm.shfl.sync down %v${all.id}, %v${x.id}, %v${far.id}, %v${last.id} : $t -> $t")
+}
+pub fn Kernel.warp_shfl_up(mut k: Kernel, x: Val, delta: u64) -> Val {
+    let all = k.full_warp()
+    let far = k.int(delta)
+    let zero = k.int(0)
+    let t = x.ty.mlir()
+    k.op(x.ty, "nvvm.shfl.sync up %v${all.id}, %v${x.id}, %v${far.id}, %v${zero.id} : $t -> $t")
+}
+pub fn Kernel.warp_shfl_idx(mut k: Kernel, x: Val, lane: Val) -> Val {
     let all = k.full_warp()
     let last = k.int(31)
+    let t = x.ty.mlir()
+    k.op(x.ty, "nvvm.shfl.sync idx %v${all.id}, %v${x.id}, %v${lane.id}, %v${last.id} : $t -> $t")
+}
+// Reduce an f32 or i32 over each group of `lanes` neighbouring lanes. Every lane gets its group's result.
+pub fn Kernel.warp_reduce(mut k: Kernel, how: Reduce, x: Val, lanes: u64) -> Val
+    requires lanes >= 1 && lanes <= 32 && lanes & (lanes - 1) == 0 {
     let out = x
     let hop = lanes / 2
     while hop > 0 {
-        let far = k.int(hop)
-        let y = k.op(.F32, "nvvm.shfl.sync bfly %v${all.id}, %v${out.id}, %v${far.id}, %v${last.id} : f32 -> f32")
+        let y = k.warp_shfl_xor(out, hop)
         out = k.join(how, out, y)
         hop /= 2
     }
@@ -63,6 +183,70 @@ pub fn Kernel.warp_reduce(mut k: Kernel, how: Reduce, x: Val, lanes: u64) -> Val
 pub fn Kernel.warp_any(mut k: Kernel, x: Val) -> Val {
     let all = k.full_warp()
     k.op(.I1, "nvvm.vote.sync any %v${all.id}, %v${x.id} -> i1")
+}
+pub fn Kernel.warp_all(mut k: Kernel, x: Val) -> Val {
+    let all = k.full_warp()
+    k.op(.I1, "nvvm.vote.sync all %v${all.id}, %v${x.id} -> i1")
+}
+pub fn Kernel.warp_ballot(mut k: Kernel, x: Val) -> Val {
+    let all = k.full_warp()
+    k.op(.I32, "nvvm.vote.sync ballot %v${all.id}, %v${x.id} -> i32")
+}
+// Reduce an f32 across all threads of the block using a reusable shared scratch buffer of at least
+// (block / 32) * 4 bytes. Every thread receives the block-wide result.
+pub fn Kernel.block_reduce_with(mut k: Kernel, how: Reduce, x: Val, scratch: Val) -> Val requires k.block % 32 == 0 {
+    let warps = k.block / 32
+    let w = k.warp_reduce(how, x, 32)
+    if warps == 1 { return w }
+    let tid = k.tid()
+    let lane = k.remi(tid, 32)
+    let warp = k.divi(tid, 32)
+    let zero = k.int(0)
+    let is_lane0 = k.eq(lane, zero)
+    k.when(is_lane0) { mut k =>
+        let p = k.offset(scratch, warp, .F32)
+        k.store(p, w)
+    }
+    k.barrier()
+    let is_warp0 = k.eq(warp, zero)
+    k.when(is_warp0) { mut k =>
+        let id = match how { .Add => k.zero(.F32), .Max => k.neg_inf(), .Min => k.pos_inf() }
+        let limit = k.int(warps)
+        let active = k.lt(lane, limit)
+        let v = k.reg(id)
+        k.when(active) { mut k =>
+            let p = k.offset(scratch, lane, .F32)
+            k.set(v, k.load(p, .F32))
+        }
+        let step = 1u64
+        while step < warps { step *= 2 }
+        let total = k.warp_reduce(how, k.get(v), step)
+        k.when(is_lane0) { mut k => k.store(scratch, total) }
+    }
+    k.barrier()
+    k.load(scratch, .F32)
+}
+pub fn Kernel.block_reduce(mut k: Kernel, how: Reduce, x: Val) -> Val requires k.block % 32 == 0 {
+    let warps = k.block / 32
+    if warps == 1 { return k.warp_reduce(how, x, 32) }
+    let scratch = k.shared(warps * 4)
+    k.block_reduce_with(how, x, scratch)
+}
+
+// Atomics on global or shared memory. Return the previous value stored at p.
+pub fn Kernel.atomic_add(mut k: Kernel, p: Val, x: Val) -> Val {
+    let op = if x.ty == Ty.F32 { "fadd" } else { "add" }
+    k.op(x.ty, "llvm.atomicrmw $op %v${p.id}, %v${x.id} monotonic : ${p.ty.mlir()}, ${x.ty.mlir()}")
+}
+pub fn Kernel.atomic_max_i32(mut k: Kernel, p: Val, x: Val) -> Val {
+    k.op(.I32, "llvm.atomicrmw max %v${p.id}, %v${x.id} monotonic : ${p.ty.mlir()}, i32")
+}
+pub fn Kernel.atomic_min_i32(mut k: Kernel, p: Val, x: Val) -> Val {
+    k.op(.I32, "llvm.atomicrmw min %v${p.id}, %v${x.id} monotonic : ${p.ty.mlir()}, i32")
+}
+pub fn Kernel.atomic_cas_i32(mut k: Kernel, p: Val, expected: Val, desired: Val) -> Val {
+    let pair = k.op(.I32, "llvm.cmpxchg %v${p.id}, %v${expected.id}, %v${desired.id} monotonic monotonic : ${p.ty.mlir()}, i32")
+    k.op(.I32, "llvm.extractvalue %v${pair.id}[0] : !llvm.struct<(i32, i1)>")
 }
 // True in one lane of the warp. Run a warp together up to a tcgen05 MMA and elect right there. If a single thread
 // takes the whole path instead, the compiler cannot tell it is alone and wraps every MMA in a loop over lanes.

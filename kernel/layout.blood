@@ -249,8 +249,26 @@ pub fn Layout.at_coord(l: Layout, coord: IntTuple) -> u64 fails { LayoutError } 
     crd2idx(coord, l.shape, l.stride)?
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Swizzle { pub bits: u64, pub base: u64, pub shift: u64 }
+
+pub fn swizzle(bits: u64, base: u64, shift: u64) -> Swizzle { Swizzle { bits, base, shift } }
+pub fn swizzle_plain() -> Swizzle { Swizzle { bits: 0, base: 0, shift: 0 } }
+// Standard 16-byte-preserving XOR swizzles (32B, 64B, 128B periods) for shared memory tiles.
+priv fn base_for_16b(elem_bytes: u64) -> u64 requires elem_bytes == 1 || elem_bytes == 2 || elem_bytes == 4 {
+    match elem_bytes { 1 => 4, 2 => 3, _ => 2 }
+}
+pub fn swizzle_32b(elem_bytes: u64) -> Swizzle requires elem_bytes == 1 || elem_bytes == 2 || elem_bytes == 4 {
+    Swizzle { bits: 1, base: base_for_16b(elem_bytes), shift: 3 }
+}
+pub fn swizzle_64b(elem_bytes: u64) -> Swizzle requires elem_bytes == 1 || elem_bytes == 2 || elem_bytes == 4 {
+    Swizzle { bits: 2, base: base_for_16b(elem_bytes), shift: 3 }
+}
+pub fn swizzle_128b(elem_bytes: u64) -> Swizzle requires elem_bytes == 1 || elem_bytes == 2 || elem_bytes == 4 {
+    Swizzle { bits: 3, base: base_for_16b(elem_bytes), shift: 3 }
+}
+// Bank-conflict-free swizzle for 32x32 32-bit shared-memory transpose tiles.
+pub fn swizzle_transpose_32() -> Swizzle { Swizzle { bits: 5, base: 0, shift: 5 } }
 
 pub fn Swizzle.at(s: Swizzle, offset: u64) -> u64 {
     if s.base >= 64 || s.shift >= 64 - s.base { return offset }

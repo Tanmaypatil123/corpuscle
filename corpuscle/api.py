@@ -38,6 +38,11 @@ FP8 = {np.dtype(np.uint8): ("fp8", np.dtype(np.uint16), 16, ("gemm_tcgen05_pair_
 TRANSPOSE = {np.dtype(t): "transpose" for t in (np.float32, np.int32, np.uint32)}
 TRANSPOSE |= {np.dtype(t): "transpose16" for t in (np.float16, np.int16, np.uint16)}
 SOFTMAX = {np.dtype(np.float32): "softmax"}
+RMSNORM = {np.dtype(np.float32): "rmsnorm"}
+LAYERNORM = {np.dtype(np.float32): "layernorm"}
+SWIGLU = {np.dtype(np.float32): "swiglu"}
+ROPE = {np.dtype(np.float32): "rope"}
+GEMV = {np.dtype(np.float32): "gemv_f32"}
 TYPES = MATMUL | FP8 | TRANSPOSE
 # Kernels count in signed 32 bits and round sizes up to a tile, which must not overflow.
 MAX_SIZE, MAX_PITCH = 2**31 - 4096, 2**31 - 1
@@ -297,6 +302,135 @@ class Device:
                               rows, n, src.pitch, dst.pitch)
             return self._download(dst) if out is None else out
 
+    def rmsnorm(self, x, weight, eps=1e-5, out=None):
+        """RMSNorm of each float32 row: x * rsqrt(mean(x^2) + eps) * weight. weight is 1D (n,) or 2D (1, n). out may be x."""
+        self._check("x", x, RMSNORM)
+        w = self._as_row("weight", weight, x.shape[1], RMSNORM)
+        m, n = x.shape
+        in_place = isinstance(x, Matrix) and isinstance(out, Matrix) and (x.ptr, x.pitch) == (out.ptr, out.pitch)
+        self._check_out(out, (m, n), x.dtype, w, *([] if in_place else [x]))
+        kernel = self._kernel("rmsnorm", x.dtype, (RMSNORM[x.dtype],))
+        if 0 in (m, n):
+            return np.empty((m, n), x.dtype) if out is None else out
+        with self._scratch() as held:
+            src = self._place(held, x, 4)
+            pw = self._place(held, w, 4)
+            dst = self._temp(held, (m, n), x.dtype, 4) if out is None else out
+            for row, rows, grid in slices(m, 1, kernel):
+                kernel.launch(grid, src._part(row, 0, (rows, n))._arg, pw._arg, dst._part(row, 0, (rows, n))._arg,
+                              rows, n, src.pitch, dst.pitch, float(eps))
+            return self._download(dst) if out is None else out
+
+    def layernorm(self, x, gamma, beta, eps=1e-5, out=None):
+        """LayerNorm of each float32 row: ((x - mean) * rsqrt(var + eps)) * gamma + beta. out may be x."""
+        self._check("x", x, LAYERNORM)
+        g = self._as_row("gamma", gamma, x.shape[1], LAYERNORM)
+        b = self._as_row("beta", beta, x.shape[1], LAYERNORM)
+        m, n = x.shape
+        in_place = isinstance(x, Matrix) and isinstance(out, Matrix) and (x.ptr, x.pitch) == (out.ptr, out.pitch)
+        self._check_out(out, (m, n), x.dtype, g, b, *([] if in_place else [x]))
+        kernel = self._kernel("layernorm", x.dtype, (LAYERNORM[x.dtype],))
+        if 0 in (m, n):
+            return np.empty((m, n), x.dtype) if out is None else out
+        with self._scratch() as held:
+            src = self._place(held, x, 4)
+            pg, pb = self._place(held, g, 4), self._place(held, b, 4)
+            dst = self._temp(held, (m, n), x.dtype, 4) if out is None else out
+            for row, rows, grid in slices(m, 1, kernel):
+                kernel.launch(grid, src._part(row, 0, (rows, n))._arg, pg._arg, pb._arg,
+                              dst._part(row, 0, (rows, n))._arg, rows, n, src.pitch, dst.pitch, float(eps))
+            return self._download(dst) if out is None else out
+
+    def swiglu(self, gate, up_proj, out=None):
+        """Fused SwiGLU over matching 2D float32 matrices: silu(gate) * up_proj. out may equal gate or up_proj."""
+        self._check("gate", gate, SWIGLU)
+        self._check("up", up_proj, SWIGLU)
+        if gate.shape != up_proj.shape:
+            raise ValueError(f"gate has shape {gate.shape} but up has shape {up_proj.shape}")
+        m, n = gate.shape
+        total = m * n
+        if total > MAX_SIZE:
+            raise ValueError(f"swiglu element count {total} exceeds {MAX_SIZE}")
+        inputs = [a for a in (gate, up_proj)
+                  if not (isinstance(a, Matrix) and isinstance(out, Matrix) and (a.ptr, a.pitch) == (out.ptr, out.pitch))]
+        self._check_out(out, (m, n), gate.dtype, *inputs)
+        kernel = self._kernel("swiglu", gate.dtype, (SWIGLU[gate.dtype],))
+        if 0 in (m, n):
+            return np.empty((m, n), gate.dtype) if out is None else out
+        with self._scratch() as held:
+            pg = self._place_packed(held, gate)
+            pu = self._place_packed(held, up_proj)
+            direct = isinstance(out, Matrix) and out.pitch == n
+            dst = out if direct else self._temp(held, (m, n), gate.dtype, 1)
+            kernel.launch((up(total, kernel.tile_n), 1), pg._arg, pu._arg, dst._arg, total)
+            if out is None:
+                return self._download(dst)
+            if not direct:
+                self._copy(out, dst)
+            return out
+
+    def rope(self, x, cos, sin, out=None):
+        """Rotary positional embedding (half-split / NeoX) on 2D float32 x (rows, dim).
+
+        cos and sin have shape (seq_len, dim // 2); row r rotates with position r % seq_len. out may be x.
+        """
+        self._check("x", x, ROPE)
+        self._check("cos", cos, ROPE)
+        self._check("sin", sin, ROPE)
+        rows, dim = x.shape
+        if dim % 2:
+            raise ValueError(f"rope requires an even column count, got {dim}")
+        half = dim // 2
+        if cos.shape != sin.shape or cos.shape[1] != half or cos.shape[0] < 1:
+            raise ValueError(f"cos and sin must have matching shape (seq_len >= 1, {half}), got {cos.shape} and {sin.shape}")
+        in_place = isinstance(x, Matrix) and isinstance(out, Matrix) and (x.ptr, x.pitch) == (out.ptr, out.pitch)
+        self._check_out(out, (rows, dim), x.dtype, cos, sin, *([] if in_place else [x]))
+        kernel = self._kernel("rope", x.dtype, (ROPE[x.dtype],))
+        if 0 in (rows, dim):
+            return np.empty((rows, dim), x.dtype) if out is None else out
+        seq_len = cos.shape[0]
+        with self._scratch() as held:
+            src = self._place(held, x, 1)
+            pc, ps = self._place_packed(held, cos), self._place_packed(held, sin)
+            dst = self._temp(held, (rows, dim), x.dtype, 1) if out is None else out
+            for row, count, grid in slices(rows, 1, kernel):
+                if row % seq_len == 0:
+                    kernel.launch(grid, src._part(row, 0, (count, dim))._arg, pc._arg, ps._arg,
+                                  dst._part(row, 0, (count, dim))._arg, count, dim, src.pitch, dst.pitch, seq_len)
+                else:
+                    pos0 = row % seq_len
+                    rem = min(count, seq_len - pos0)
+                    kernel.launch((1, up(rem, kernel.tile_m)), src._part(row, 0, (rem, dim))._arg,
+                                  pc._part(pos0, 0, (seq_len - pos0, half))._arg,
+                                  ps._part(pos0, 0, (seq_len - pos0, half))._arg,
+                                  dst._part(row, 0, (rem, dim))._arg, rem, dim, src.pitch, dst.pitch, seq_len - pos0)
+                    if rem < count:
+                        rest = count - rem
+                        kernel.launch((1, up(rest, kernel.tile_m)), src._part(row + rem, 0, (rest, dim))._arg, pc._arg, ps._arg,
+                                      dst._part(row + rem, 0, (rest, dim))._arg, rest, dim, src.pitch, dst.pitch, seq_len)
+            return self._download(dst) if out is None else out
+
+    def gemv(self, a, x, out=None):
+        """Float32 matrix-vector product a @ x. a is (m, k); x is 1D (k,) or 2D (1, k).
+
+        Returns a 1D (m,) NumPy array when out is None, or writes into out (Matrix of shape (1, m)).
+        """
+        self._check("a", a, GEMV)
+        m, k = a.shape
+        xv = self._as_row("x", x, k, GEMV)
+        self._check_out(out, (1, m), a.dtype, a, xv)
+        kernel = self._kernel("gemv", a.dtype, (GEMV[a.dtype],))
+        if m == 0:
+            return np.empty((0,), a.dtype) if out is None else out
+        with self._scratch() as held:
+            pa = self._place(held, a, 4)
+            px = self._place(held, xv, 4)
+            dst = self._temp(held, (1, m), a.dtype, 1) if out is None else out
+            for row, rows, grid in slices(m, 1, kernel):
+                kernel.launch(grid, pa._part(row, 0, (rows, k))._arg, px._arg,
+                              dst._part(0, row, (1, rows))._arg, rows, k, pa.pitch)
+            return self._download(dst).reshape(m) if out is None else out
+
     # Checks. They all run before anything is allocated.
 
     def _layout(self, shape, dtype, pitch, multiple):
@@ -397,6 +531,25 @@ class Device:
         ptr = self._alloc(shape[0] * pitch * dtype.itemsize)
         held.append(c.c_void_p(ptr))
         return Matrix(self, ptr, shape, dtype, pitch)
+
+    def _as_row(self, name, x, cols, types):
+        if isinstance(x, np.ndarray) and x.ndim == 1:
+            if x.dtype not in types:
+                raise TypeError(f"{name} is {x.dtype}, expected {' or '.join(map(str, types))}")
+            if x.shape[0] != cols:
+                raise ValueError(f"{name} has length {x.shape[0]}, expected {cols}")
+            return x.reshape(1, cols)
+        self._check(name, x, types)
+        if x.shape != (1, cols):
+            raise ValueError(f"{name} has shape {x.shape}, expected (1, {cols})")
+        return x
+
+    def _place_packed(self, held, x):
+        if isinstance(x, Matrix) and 0 not in x.shape and x.pitch == x.shape[1]:
+            return x
+        matrix = self._temp(held, x.shape, x.dtype, 1)
+        self._copy(matrix, x)
+        return matrix
 
     def _place(self, held, x, multiple):
         """Put x on the GPU if it is not there. An empty view may have no address, so it gets one."""
