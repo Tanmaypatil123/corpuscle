@@ -8,12 +8,12 @@ TFLOP/s for BF16 8192³ products, FP32 2048³ for `gemm_fma`, and GB/s read plus
 
 | GPU | transpose GB/s | gemm_fma | gemm_mma | wgmma or paired tcgen05 | cuBLAS | Share of cuBLAS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| RTX 3060 | 294 | 7.6 | 26 | — | — | — |
-| Tesla T4 | 166 | 5.5 | — | — | — | — |
+| RTX 3060 | 317 | 7.6 | 26 | — | — | — |
+| Tesla T4 | 178 | 5.5 | — | — | — | — |
 | L4 | 227 | 13.5 | 81 | — | 87 | 93% |
-| A100-SXM4-40GB | 967 | 16.2 | 269 | — | 294 | 91% |
-| H100 80GB HBM3 | 1,767 | 40 | 435 | 832 | 902 | 92% |
-| B200 | 1,994 | 40 | 469 | 1,941 | 2,159 | 90% |
+| A100-SXM4-40GB | 1,257 | 16.2 | 269 | — | 294 | 91% |
+| H100 80GB HBM3 | 2,780 | 40 | 435 | 838 | 902 | 93% |
+| B200 | 4,875 | 40 | 476 | 1,941 | 2,159 | 90% |
 
 - Each number is the median of 15 CUDA-event batches of 5 launches from one run. Modal can serve an H200 for an `H100` request, so check the recorded GPU name.
 - `gemm_fma` used to hold one accumulator per thread and reached 1.1 TFLOP/s on the RTX 3060, 0.87 on T4, 2.2 on L4, 4.7 on A100, 8.2 on H100 and 9.1 on B200. Giving each thread 8 × 8 accumulators in a 64 × 128 tile, with double-buffered copies, made it 3 to 7 times faster. Tiles of 128 × 128, 128 × 64 and 64 × 64 were slower on the RTX 3060.
@@ -45,6 +45,21 @@ Time saved by wide stores on 8192 × 8192 FP16 results, with old and new kernels
 | H100 `gemm_mma` | 72% | 37% | 14% | 3% |
 | H100 `gemm_wgmma` | 76% | 55% | 27% | 9% |
 | B200 `gemm_mma` | 60% | 31% | 11% | 3% |
+
+## Normalization, activations, RoPE and FP32 GEMV (v0.0.6)
+
+Effective memory bandwidth in GB/s across all six GPUs for FP32 `softmax` (`4096 × 1024`), `rmsnorm` (`4096 × 4096`), `layernorm` (`4096 × 4096`), `swiglu` (`16,777,216` elements), `rope` (`32,768 × 128`), and `gemv_f32` (`4096 × 4096`).
+
+| GPU | `softmax` | `rmsnorm` | `layernorm` | `swiglu` | `rope` | `gemv_f32` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX 3060 | 313 | 319 | 318 | 307 | 219 | 332 |
+| Tesla T4 | 184 | 233 | 236 | 243 | 184 | 269 |
+| L4 | 1,196* | 207 | 233 | 236 | 1,517* | 258 |
+| A100-SXM4-40GB | 1,024 | 1,237 | 1,232 | 1,275 | 1,187 | 1,281 |
+| H100 80GB HBM3 | 2,947 | 2,727 | 2,666 | 2,887 | 3,024 | 2,580 |
+| B200 | 2,889 | 5,518 | 4,834 | 6,232 | 2,799 | 6,271 |
+
+*\*On L4, the 16 MB `softmax` and `rope` benchmark inputs fit inside the 48 MB L2 cache.*
 
 ## FP8 matrix multiplication
 
